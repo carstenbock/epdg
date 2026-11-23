@@ -180,7 +180,7 @@ sa_dumps_are_address_filtered({_Dir, Log, _}) ->
 %% kilobytes — independent of how many foreign policies exist.
 foreign_policies_never_reach_the_beam({Dir, _Log, _}) ->
     {ok, Dump} = file:read_file(filename:join(Dir, "pol_all")),
-    Reached = os:cmd(epdg_xfrm:policy_list_cmd(?LOCAL)),
+    Reached = epdg_xfrm:own_policy_dump(?LOCAL),
     Pols = epdg_xfrm:list_policies(?LOCAL),
     [?_assert(byte_size(Dump) > 500000),
      ?_assertEqual(own_policies(), Reached),

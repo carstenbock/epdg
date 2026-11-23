@@ -42,11 +42,7 @@ parses_both_sas_test() ->
 %% BEAM must stay small per SA and must still yield exactly the same SAs:
 %% the reconciler deletes what it does not find claimed.
 reduced_dump_yields_the_same_sas_test() ->
-    File = filename:join(os:getenv("TMPDIR", "/tmp"),
-                         "epdg_xfrm_state_" ++ os:getpid()),
-    ok = file:write_file(File, state_output()),
-    Reduced = os:cmd("cat " ++ File ++ " | " ++ epdg_xfrm:state_reduce_filter()),
-    ok = file:delete(File),
+    Reduced = epdg_xfrm:reduce_state_dump(list_to_binary(state_output())),
     ?assertEqual(epdg_xfrm:parse_state_list(state_output()),
                  epdg_xfrm:parse_state_list(Reduced)),
     ?assertEqual(4, length(string:lexemes(Reduced, "\n"))),

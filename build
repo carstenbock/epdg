@@ -5,11 +5,15 @@ REGISTRY="${REGISTRY:-harbor.volte.io/cnaas}"
 IMAGE="epdg"
 
 echo "Building ${IMAGE} version ${VERSION}"
+# The default (last) stage is the distroless runtime image; the debug stage
+# is the same build with a shell and the Alpine tools (ADR-0050).
 docker build -t "${REGISTRY}/${IMAGE}:latest" -f docker/Dockerfile .
 docker tag "${REGISTRY}/${IMAGE}:latest" "${REGISTRY}/${IMAGE}:${VERSION}"
+docker build --target debug -t "${REGISTRY}/${IMAGE}:${VERSION}-debug" -f docker/Dockerfile .
 
 # Authenticate to Harbor with the shared cnaas push robot before pushing.
 . "$(dirname "$0")/../harbor-login.sh"
 
 docker push "${REGISTRY}/${IMAGE}:latest"
 docker push "${REGISTRY}/${IMAGE}:${VERSION}"
+docker push "${REGISTRY}/${IMAGE}:${VERSION}-debug"

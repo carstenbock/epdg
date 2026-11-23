@@ -1,0 +1,10 @@
+%% Name resolution of the distroless image (ADR-0050).
+%%
+%% Erlang's default lookup method, `native', starts the helper program
+%% inet_gethost through `/bin/sh -c', and the image has no shell. With this
+%% file the BEAM resolves names itself: /etc/hosts first, then the name
+%% servers and search domains of /etc/resolv.conf (both written by the
+%% kubelet and re-read when they change).
+{hosts_file, "/etc/hosts"}.
+{resolv_conf, "/etc/resolv.conf"}.
+{lookup, [file, dns]}.

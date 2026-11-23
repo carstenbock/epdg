@@ -539,10 +539,19 @@ rebar3 as prod release
 ./Bump.sh patch     # or: minor | major | rc | release
 ```
 
-The Docker image (`docker/Dockerfile`, `erlang:26-alpine`) builds the
-release and additionally compiles `apps/epdg/c_src/epdg_tun_port.c` — a tiny
-stdio bridge the GTP-U forwarder uses to plumb the shared TUN device to the
-GTP-U socket.
+`docker/Dockerfile` has three stages. `build` (`erlang:26-alpine`) runs the
+tests, builds the release and compiles two static helpers:
+`apps/epdg/c_src/epdg_tun_port.c`, a tiny stdio bridge the GTP-U forwarder
+uses to plumb the shared TUN device to the GTP-U socket, and
+`apps/epdg/c_src/epdg_prestop.c`, the pod's preStop hook. The default stage
+`runtime` is `FROM scratch`: the release, `ip`, `nft`, `ethtool` and their
+shared libraries, collected by `scripts/make-rootfs.sh`; no shell. The stage
+`debug` is the build stage as a runnable image and is pushed as
+`<version>-debug`.
+
+Because the runtime image has no `/bin/sh`, the code must not use `os:cmd/1`
+or `open_port({spawn, ...})`; external programs go through `epdg_exec`. A
+program added there has to be added to `PROGRAMS` in `scripts/make-rootfs.sh`.
 
 ---
 

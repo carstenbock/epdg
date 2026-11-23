@@ -23,9 +23,9 @@
 %% themselves.
 -export([parse_state_list/1, parse_policy_list/1]).
 -ifdef(TEST).
-%% The policy pipeline itself, so the EUnit suite (epdg_xfrm_scope_tests) can
-%% measure what it lets through to the BEAM.
--export([policy_list_cmd/1, state_reduce_filter/0]).
+%% The dump filters themselves, so the EUnit suites (epdg_xfrm_list_tests,
+%% epdg_xfrm_scope_tests) can measure what they let through to the parsers.
+-export([own_policy_dump/1, reduce_state_dump/1]).
 -endif.
 
 -define(SERVER, ?MODULE).
@@ -102,7 +102,7 @@ list_sas(LocalIP) ->
         netlink -> epdg_xfrm_nl:list_sas(LocalIP);
         ip ->
             lists:usort(lists:append(
-                [parse_state_list(os:cmd(Cmd)) || Cmd <- state_list_cmds(LocalIP)]))
+                [parse_state_list(state_dump(Key, LocalIP)) || Key <- ["src", "dst"]]))
     end.
 
 %% Inventory of the XFRM policies whose first template has LocalIP as an
@@ -111,10 +111,10 @@ list_sas(LocalIP) ->
 %% first template's outer endpoints + reqid.
 %%
 %% The kernel has no dump filter for policies and iproute2 cannot select by
-%% template, so the dump is piped through awk and only matching blocks reach
-%% the BEAM: memory is bounded by our own policies, the pipe throttles `ip'.
-%% The CPU cost of the dump itself still grows with the host's SPD. Like
-%% list_sas/1 this runs in the calling process.
+%% template, so the whole dump is read as one binary (one byte per
+%% character) and only the matching blocks are turned into strings for the
+%% parser. Memory and CPU of the dump itself still grow with the host's SPD.
+%% Like list_sas/1 this runs in the calling process.
 -spec list_policies(inet:ip_address()) ->
           [#{src := string(), dst := string(),
              dir := in | out | fwd,
@@ -124,7 +124,7 @@ list_sas(LocalIP) ->
 list_policies(LocalIP) ->
     case backend() of
         netlink -> epdg_xfrm_nl:list_policies(LocalIP);
-        ip      -> parse_policy_list(os:cmd(policy_list_cmd(LocalIP)))
+        ip      -> parse_policy_list(own_policy_dump(LocalIP))
     end.
 
 %%====================================================================
@@ -227,8 +227,8 @@ handle_call(flush_all, _From, #state{backend = netlink} = State) ->
     epdg_xfrm_nl:flush_all(),
     {reply, ok, State#state{static = #{}}};
 handle_call(flush_all, _From, State) ->
-    os:cmd("ip xfrm state flush 2>/dev/null"),
-    os:cmd("ip xfrm policy flush 2>/dev/null"),
+    _ = epdg_exec:cmd("ip xfrm state flush"),
+    _ = epdg_exec:cmd("ip xfrm policy flush"),
     {reply, ok, State#state{static = #{}}};
 handle_call(_Req, _From, State) ->
     {reply, {error, unknown}, State}.
@@ -264,13 +264,10 @@ do_create_sa(Params, #state{backend = netlink, offload_mode = Offload, iface = I
 do_create_sa(#{spi := SPI, src_ip := Src, dst_ip := Dst,
                enc_alg := EncAlg, enc_key := EncKey} = Params,
              #state{offload_mode = Offload, iface = Iface}) ->
-    %% Algorithm names like `cbc(aes)` and `hmac(sha256)` contain `(` / `)`
-    %% which are shell metacharacters. Wrap them in single quotes so that
-    %% `os:cmd/1` (which invokes `/bin/sh -c`) passes them verbatim to
-    %% `ip xfrm`. Without the quoting the shell aborts with a "syntax
-    %% error: unexpected (" before `ip` is ever spawned and the SA silently
-    %% never installs — the UE would then complete IKE_AUTH but all ESP
-    %% packets would be dropped by the kernel (no matching state).
+    %% Algorithm names like `cbc(aes)` and `hmac(sha256)` contain `(` / `)`.
+    %% The command is run without a shell (epdg_exec:cmd/1 splits it at
+    %% blanks only), so they reach `ip xfrm` verbatim and must NOT be quoted:
+    %% a quote would become part of the algorithm name.
     %% Use `auth-trunc` with the explicit truncation length mandated by
     %% the IKEv2 integrity transform. `ip xfrm ... auth ALGO KEY` defaults
     %% to a hard-coded 96-bit ICV for every algorithm, which is correct
@@ -286,7 +283,7 @@ do_create_sa(#{spi := SPI, src_ip := Src, dst_ip := Dst,
         {ok, AuthAlg} ->
             AuthKey  = maps:get(auth_key, Params, <<>>),
             TruncLen = auth_trunc_bits(AuthAlg),
-            io_lib:format(" auth-trunc '~s' 0x~s ~B",
+            io_lib:format(" auth-trunc ~s 0x~s ~B",
                           [auth_alg_str(AuthAlg), bin2hex(AuthKey), TruncLen]);
         error -> ""
     end,
@@ -351,7 +348,7 @@ do_create_sa(#{spi := SPI, src_ip := Src, dst_ip := Dst,
     %% not the SA. strongSwan sets the same flag unconditionally.
     Cmd = io_lib:format(
         "ip xfrm state add src ~s dst ~s proto esp spi 0x~.16B~s~s "
-        "enc '~s' 0x~s~s~s mode tunnel flag af-unspec~s",
+        "enc ~s 0x~s~s~s mode tunnel flag af-unspec~s",
         [ip_str(Src), ip_str(Dst), SPI, ReqidPart, EsnPart,
          enc_alg_str(EncAlg), bin2hex(EncKey), AuthPart, EncapPart,
          if_id_part(xfrm_if())]),
@@ -399,7 +396,7 @@ do_delete_sa(#{spi := SPI, src_ip := Src, dst_ip := Dst}) ->
 do_delete_sa(#{spi := SPI}) ->
     %% `deleteall' prints nothing whether or not an SA matched, so this rare
     %% path (outer addresses lost) leaves the counters alone.
-    Cmd = io_lib:format("ip xfrm state deleteall spi 0x~.16B 2>/dev/null", [SPI]),
+    Cmd = io_lib:format("ip xfrm state deleteall spi 0x~.16B", [SPI]),
     _ = run_cmd(lists:flatten(Cmd)),
     ok;
 do_delete_sa(_) ->
@@ -426,7 +423,7 @@ do_flush_sa_endpoint(ip, Params) ->
 
 do_flush_sa_endpoint(#{src_ip := Src, dst_ip := Dst}) ->
     Cmd = io_lib:format(
-        "ip xfrm state deleteall src ~s dst ~s proto esp 2>/dev/null",
+        "ip xfrm state deleteall src ~s dst ~s proto esp",
         [ip_str(Src), ip_str(Dst)]),
     _ = run_cmd(lists:flatten(Cmd)),
     ok;
@@ -668,7 +665,7 @@ local_route(ip, Op, out, Dst, #{name := Name, local_table := Table}) ->
                         [Fam, atom_to_list(Op), Dst, Name, Table]),
     case Op of
         replace -> run_cmd(lists:flatten(Cmd));
-        del     -> _ = os:cmd(lists:flatten(Cmd) ++ " 2>/dev/null"), ok
+        del     -> _ = epdg_exec:cmd(Cmd), ok
     end;
 local_route(_Backend, _Op, _Dir, _Dst, _If) ->
     ok.
@@ -680,41 +677,79 @@ local_route(_Backend, _Op, _Dir, _Dst, _If) ->
 %% One kernel-filtered dump per direction (inbound: dst = us, outbound:
 %% src = us); the address filter is an AND over src and dst, so "either
 %% endpoint" takes two dumps.
-state_list_cmds(LocalIP) ->
+state_dump(Key, LocalIP) ->
     Local = lists:flatten(ip_str(LocalIP)),
-    [lists:flatten(io_lib:format(
-         "ip xfrm state list ~s ~s proto esp 2>/dev/null | ~s",
-         [Key, Local, state_reduce_filter()]))
-     || Key <- ["src", "dst"]].
+    {_, Dump} = epdg_exec:run("ip", ["xfrm", "state", "list", Key, Local,
+                                     "proto", "esp"]),
+    reduce_state_dump(Dump).
 
 %% Of each SA only the "src A dst B" line and the "proto esp spi ..." line
-%% reach the BEAM; parse_state_block/1 reads nothing else. os:cmd/1 returns a
-%% list of characters (16 bytes each), so the full dump of 30,000 SAs (20 MB
-%% of text, keys included) took several hundred MB every sweep and the ePDG
-%% was OOM-killed at about 15,000 UEs.
-state_reduce_filter() ->
-    "awk '/^src / || $1 == \"proto\"'".
+%% are turned into a string; parse_state_block/1 reads nothing else. A string
+%% is a list of characters (16 bytes each), so the full dump of 30,000 SAs
+%% (20 MB of text, keys included) took several hundred MB every sweep and the
+%% ePDG was OOM-killed at about 15,000 UEs.
+-spec reduce_state_dump(binary()) -> string().
+reduce_state_dump(Dump) ->
+    lists:append([binary_to_list(L) ++ "\n" || L <- dump_lines(Dump),
+                                              keep_state_line(L)]).
+
+keep_state_line(<<"src ", _/binary>>) -> true;
+keep_state_line(Line) ->
+    case string:lexemes(Line, " \t") of
+        [<<"proto">> | _] -> true;
+        _                 -> false
+    end.
 
 %% Keep a policy block only if a "tmpl src A dst B" line names LocalIP.
 %% A block starts at every unindented line (see split_blocks/1).
-policy_list_cmd(LocalIP) ->
-    Local = lists:flatten(ip_str(LocalIP)),
-    lists:flatten(io_lib:format(
-        "ip xfrm policy list 2>/dev/null | awk -v ip=~s '"
-        "/^[^ \t]/ { if (keep) printf \"%s\", blk; blk = \"\"; keep = 0 } "
-        "{ blk = blk $0 \"\\n\"; "
-        "if ($1 == \"tmpl\" && ($3 == ip || $5 == ip)) keep = 1 } "
-        "END { if (keep) printf \"%s\", blk }'", [Local])).
+-spec own_policy_dump(inet:ip_address()) -> string().
+own_policy_dump(LocalIP) ->
+    Local = iolist_to_binary(ip_str(LocalIP)),
+    {_, Dump} = epdg_exec:run("ip", ["xfrm", "policy", "list"]),
+    {Last, Keep, Kept} =
+        lists:foldl(
+          fun(Line, {Blk, KeepBlk, Acc}) ->
+                  {Blk1, Keep1, Acc1} =
+                      case starts_block(Line) of
+                          true  -> {[], false, keep_block(Blk, KeepBlk, Acc)};
+                          false -> {Blk, KeepBlk, Acc}
+                      end,
+                  {[Line | Blk1], Keep1 orelse names_tmpl(Line, Local), Acc1}
+          end, {[], false, []}, dump_lines(Dump)),
+    lists:append(lists:reverse(keep_block(Last, Keep, Kept))).
+
+keep_block(Blk, true, Acc) ->
+    [lists:append([binary_to_list(L) ++ "\n" || L <- lists:reverse(Blk)]) | Acc];
+keep_block(_Blk, false, Acc) ->
+    Acc.
+
+starts_block(<<C, _/binary>>) -> C =/= $\s andalso C =/= $\t;
+starts_block(<<>>)            -> false.
+
+names_tmpl(Line, Local) ->
+    case string:lexemes(Line, " \t") of
+        [<<"tmpl">>, _, A, _, B | _] -> A =:= Local orelse B =:= Local;
+        [<<"tmpl">>, _, A | _]       -> A =:= Local;
+        _                            -> false
+    end.
+
+%% The lines of a command output, without the empty remainder after the
+%% last newline.
+dump_lines(Dump) ->
+    case lists:reverse(binary:split(Dump, <<"\n">>, [global])) of
+        [<<>> | Rest] -> lists:reverse(Rest);
+        Lines         -> lists:reverse(Lines)
+    end.
 
 %%====================================================================
 %% Hardware offload detection
 %%====================================================================
 
 detect_hw_offload(Iface) ->
-    Cmd = io_lib:format("ethtool -k ~s 2>/dev/null | grep esp-hw-offload", [Iface]),
-    case os:cmd(lists:flatten(Cmd)) of
-        "esp-hw-offload: on" ++ _ -> inline;
-        _ ->
+    {_, Out} = epdg_exec:run("ethtool", ["-k", Iface]),
+    case re:run(Out, "^esp-hw-offload: on", [multiline, {capture, none}]) of
+        match -> inline;
+        nomatch ->
             case filelib:is_file("/dev/qat_adf_ctl") of
                 true  -> crypto;
                 false -> none
@@ -725,10 +760,11 @@ detect_hw_offload(Iface) ->
 %% Helpers
 %%====================================================================
 
+%% Success is exit status 0 with no output: `ip' prints only when it fails.
 run_cmd(Cmd) ->
-    case os:cmd(Cmd ++ " 2>&1") of
-        ""    -> ok;
-        Error -> {error, list_to_binary(Error)}
+    case epdg_exec:cmd(Cmd) of
+        {0, <<>>}  -> ok;
+        {_, Error} -> {error, Error}
     end.
 
 enc_alg_str(aes_cbc_128)       -> "cbc(aes)";

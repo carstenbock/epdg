@@ -1,7 +1,8 @@
 -module(epdg_xfrm_cmd_tests).
 -include_lib("eunit/include/eunit.hrl").
 
-%% What `ip xfrm' actually receives, asserted after /bin/sh has split the words.
+%% What `ip xfrm' actually receives, asserted after the command string has
+%% been split into words (epdg_exec:cmd/1, no shell).
 %%
 %% Every silent data-plane break this module has produced was a malformed
 %% command string rather than bad logic: unquoted `cbc(aes)' aborting the shell
@@ -29,7 +30,7 @@
 xfrm_cmd_test_() ->
     {foreach, fun setup/0, fun cleanup/1,
      [fun sa_add_sets_af_unspec_flag/1,
-      fun sa_add_algorithm_names_survive_the_shell/1,
+      fun sa_add_algorithm_names_reach_ip_verbatim/1,
       fun sa_add_auth_trunc_length_follows_algorithm/1,
       fun sa_add_encap_ports_follow_direction/1,
       fun policy_add_uses_update_not_add/1,
@@ -92,10 +93,11 @@ sa_add_sets_af_unspec_flag(Ctx) ->
      ?_assert(has_seq(Argv, ["mode", "tunnel"])),
      ?_assert(has_seq(Argv, ["reqid", integer_to_list(?REQID)]))].
 
-%% `cbc(aes)' and `hmac(sha256)' contain shell metacharacters. If the quoting
-%% regresses, /bin/sh aborts with a syntax error and `ip' is never spawned: IKE
+%% `cbc(aes)' and `hmac(sha256)' must reach `ip' exactly like this. The command
+%% runs without a shell, so a quote left around a name would become part of it,
+%% `ip' would reject the algorithm, and the SA would never install: IKE
 %% completes and the kernel drops every ESP packet for want of a state.
-sa_add_algorithm_names_survive_the_shell(Ctx) ->
+sa_add_algorithm_names_reach_ip_verbatim(Ctx) ->
     ok = epdg_xfrm:create_sa(base_sa()),
     Argv = one_invocation(Ctx),
     [?_assert(lists:member("cbc(aes)", Argv)),

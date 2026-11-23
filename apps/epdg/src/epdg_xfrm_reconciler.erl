@@ -177,7 +177,7 @@ delete_item({pol, Src, Dst, Dir} = _Key) ->
 %%====================================================================
 
 %% The listing is already scoped to Local (kernel address filter for SAs,
-%% awk for policies). These checks are repeated here on purpose: whatever
+%% template filter for policies). These checks are repeated here on purpose: whatever
 %% the listing returns, state without our outer endpoint belongs to
 %% someone else on this node (IPsec-GW, sibling ePDG pod) and must never
 %% become a deletion candidate.

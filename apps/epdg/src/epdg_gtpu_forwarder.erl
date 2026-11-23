@@ -441,7 +441,7 @@ handle_info({Port, {exit_status, Status}}, #state{tun_port = Port} = State)
     {stop, {shared_tun_exit, {exit_status, Status}},
      State#state{tun_port = undefined}};
 %% Not in this process: it is the uplink packet path, and the check
-%% shells out.
+%% runs external commands.
 handle_info(ensure_pgwu_escape_rules, State) ->
     spawn(fun ensure_pgwu_escape_rules/0),
     erlang:send_after(?PGWU_ESCAPE_INTERVAL_MS, self(),
@@ -965,17 +965,7 @@ setup_shared_tun(Name, Table, Prio, Pools) ->
                 run_quiet(rule_cmd(Fam, "del", Sel, Table, LegacyPrio))
             end, Selectors),
             BaseCmds = [
-                io_lib:format("ip link set dev ~s up", [Name]),
-                %% Loose rp_filter on the TUN so decrypted uplink with
-                %% src=UE_IP isn't dropped as a martian (asymmetric path).
-                %% Values 0 (none) and 2 (loose) are both safe; only 1
-                %% (strict) drops asymmetric-path packets. The host or
-                %% pod-level sysctls may already set default.rp_filter
-                %% to 0 or 2, in which case new interfaces inherit it.
-                io_lib:format(
-                    "val=$(cat /proc/sys/net/ipv4/conf/~s/rp_filter "
-                    "2>/dev/null); [ \"$val\" != 1 ] || "
-                    "sysctl -wq net.ipv4.conf.~s.rp_filter=2", [Name, Name])
+                io_lib:format("ip link set dev ~s up", [Name])
             ],
             V6Cmds = case WantV6 of
                 true ->
@@ -998,6 +988,7 @@ setup_shared_tun(Name, Table, Prio, Pools) ->
                         || {Fam, Sel} <- Selectors],
             _ = WantV6 andalso ensure_ipv6_enabled(Name),
             run_cmds_or_warn(Name, BaseCmds ++ RouteCmds ++ V6Cmds ++ RuleCmds),
+            loosen_rp_filter(Name),
             %% The node's own replies to a UE (the co-located IMS IPsec
             %% gateway's SIP) come back into this TUN through the PGW-U
             %% with the node's VIP as source. Without accept_local the
@@ -1086,11 +1077,7 @@ setup_xfrm_if(InstanceId, TunName, Table, Prio, Pools) ->
             Mtu = epdg_config:get(tunnel_mtu, 1300),
             Cmds =
                 [io_lib:format("ip link set dev ~s mtu ~B", [XName, Mtu]),
-                 io_lib:format("ip link set dev ~s up", [XName]),
-                 io_lib:format(
-                     "val=$(cat /proc/sys/net/ipv4/conf/~s/rp_filter "
-                     "2>/dev/null); [ \"$val\" != 1 ] || "
-                     "sysctl -wq net.ipv4.conf.~s.rp_filter=2", [XName, XName])]
+                 io_lib:format("ip link set dev ~s up", [XName])]
                 ++ [io_lib:format("~s route replace default dev ~s table ~B",
                                   [Fam, XName, DlTable]) || Fam <- Fams]
                 ++ lists:append(
@@ -1101,6 +1088,7 @@ setup_xfrm_if(InstanceId, TunName, Table, Prio, Pools) ->
                       || Fam <- Fams])
                 ++ scope_pool_rules_cmds(Pools, XName, Table, Prio),
             run_cmds_or_warn(XName, Cmds),
+            loosen_rp_filter(XName),
             setup_conntrack_bypass(InstanceId, [XName, TunName]),
             application:set_env(epdg, xfrm_if, Params),
             application:set_env(epdg, xfrm_mode_changed, not Existed),
@@ -1270,15 +1258,15 @@ cidr_str({Base, Len}) ->
     lists:flatten(io_lib:format("~s/~B", [inet:ntoa(Base), Len])).
 
 run_quiet(Cmd) ->
-    _ = os:cmd(lists:flatten(Cmd) ++ " 2>/dev/null"),
+    _ = epdg_exec:cmd(Cmd),
     ok.
 
 run_cmds_or_warn(Name, Cmds) ->
     lists:foldl(
       fun(C, Acc) ->
-              Out = os:cmd(lists:flatten(C) ++ " 2>&1"),
+              {_, Out} = epdg_exec:cmd(C),
               case string:trim(Out) of
-                  "" -> Acc;
+                  <<>> -> Acc;
                   _  ->
                       logger:warning("TUN ~s: cmd=~s out=~s",
                                      [Name, lists:flatten(C), Out]),
@@ -1291,12 +1279,12 @@ run_cmds_or_warn(Name, Cmds) ->
 %% are already correct and the write attempts are harmless no-ops
 %% (or fail on a read-only /proc/sys).
 ensure_forwarding_sysctls(WantV6) ->
-    _ = os:cmd("sysctl -wq net.ipv4.ip_forward=1 2>&1"),
+    _ = write_sysctl("net.ipv4.ip_forward", "1"),
     verify_sysctl_exact("net.ipv4.ip_forward", "1"),
     verify_rp_filter("net.ipv4.conf.all.rp_filter"),
     case WantV6 of
         true ->
-            _ = os:cmd("sysctl -wq net.ipv6.conf.all.forwarding=1 2>&1"),
+            _ = write_sysctl("net.ipv6.conf.all.forwarding", "1"),
             verify_sysctl_exact("net.ipv6.conf.all.forwarding", "1");
         false ->
             ok
@@ -1333,19 +1321,23 @@ ensure_forwarding_sysctls(WantV6) ->
 %% input interface as SWu uplink there.
 ensure_pgwu_escape_rules() ->
     Prio = ?PGWU_ESCAPE_PRIO,
-    Sh = io_lib:format(
-        "for d in /sys/class/net/ogstun*; do "
-          "[ -e \"$d\" ] || continue; dev=${d##*/}; "
-          "ip rule list | grep -q \"^~B:.*iif $dev \" || "
-            "ip rule add iif \"$dev\" lookup main priority ~B; "
-          "ip -6 rule list | grep -q \"^~B:.*iif $dev \" || "
-            "ip -6 rule add iif \"$dev\" lookup main priority ~B; "
-        "done 2>&1",
-        [Prio, Prio, Prio, Prio]),
-    case string:trim(os:cmd(lists:flatten(Sh))) of
-        ""  -> ok;
-        Out -> logger:warning("PGW-U escape rules: ~s", [Out]), ok
-    end.
+    Devs = [filename:basename(D) || D <- filelib:wildcard("/sys/class/net/ogstun*")],
+    lists:foreach(
+      fun({Fam, Dev}) ->
+              {_, Rules} = epdg_exec:cmd(Fam ++ " rule list"),
+              Have = io_lib:format("^~B:.*iif ~s ", [Prio, Dev]),
+              case re:run(Rules, Have, [multiline, {capture, none}]) of
+                  match ->
+                      ok;
+                  nomatch ->
+                      Add = io_lib:format("~s rule add iif ~s lookup main priority ~B",
+                                          [Fam, Dev, Prio]),
+                      case epdg_exec:cmd(Add) of
+                          {0, <<>>} -> ok;
+                          {_, Out}  -> logger:warning("PGW-U escape rules: ~s", [Out])
+                      end
+              end
+      end, [{Fam, Dev} || Dev <- Devs, Fam <- ["ip", "ip -6"]]).
 
 verify_sysctl_exact(Key, Expected) ->
     case read_sysctl(Key) of
@@ -1366,7 +1358,10 @@ ensure_ipv6_enabled(Dev) ->
     Key = "net.ipv6.conf." ++ Dev ++ ".disable_ipv6",
     case read_sysctl(Key) of
         "1" ->
-            Out = string:trim(os:cmd("sysctl -wq " ++ Key ++ "=0 2>&1")),
+            Out = case write_sysctl(Key, "0") of
+                      ok              -> "";
+                      {error, Reason} -> file:format_error(Reason)
+                  end,
             case read_sysctl(Key) of
                 "0" ->
                     logger:notice("TUN ~s: IPv6 was disabled, enabled it", [Dev]);
@@ -1378,6 +1373,27 @@ ensure_ipv6_enabled(Dev) ->
             end;
         {error, Reason} ->
             logger:warning("sysctl ~s: ~s", [Key, Reason]);
+        _ ->
+            ok
+    end.
+
+%% Loose rp_filter on a device of ours, so decrypted uplink with
+%% src=UE_IP isn't dropped as a martian (asymmetric path). Values 0 (none)
+%% and 2 (loose) are both safe; only 1 (strict) drops asymmetric-path
+%% packets, so only that value is rewritten. The host or pod-level sysctls
+%% may already set default.rp_filter to 0 or 2, in which case new
+%% interfaces inherit it.
+loosen_rp_filter(Dev) ->
+    Key = "net.ipv4.conf." ++ Dev ++ ".rp_filter",
+    case read_sysctl(Key) of
+        "1" ->
+            case write_sysctl(Key, "2") of
+                ok ->
+                    ok;
+                {error, Reason} ->
+                    logger:warning("TUN ~s: sysctl ~s=1 (strict) could not be "
+                                   "set to 2: ~s", [Dev, Key, file:format_error(Reason)])
+            end;
         _ ->
             ok
     end.
@@ -1395,8 +1411,14 @@ verify_rp_filter(Key) ->
         _ -> ok
     end.
 
+write_sysctl(Key, Value) ->
+    file:write_file(sysctl_path(Key), Value).
+
+sysctl_path(Key) ->
+    "/proc/sys/" ++ re:replace(Key, "\\.", "/", [global, {return, list}]).
+
 read_sysctl(Key) ->
-    Path = "/proc/sys/" ++ re:replace(Key, "\\.", "/", [global, {return, list}]),
+    Path = sysctl_path(Key),
     case file:read_file(list_to_binary(Path)) of
         {ok, Bin} -> string:trim(binary_to_list(Bin));
         {error, _} -> {error, "cannot read " ++ Path}
@@ -1470,8 +1492,8 @@ tun_write(Port, Pkt) when is_port(Port), is_binary(Pkt) ->
 %%====================================================================
 
 cleanup_stale_tun_devices() ->
-    Raw = os:cmd("ip -o link show type tun 2>/dev/null"),
-    Lines = string:split(Raw, "\n", all),
+    {_, Raw} = epdg_exec:cmd("ip -o link show type tun"),
+    Lines = string:split(binary_to_list(Raw), "\n", all),
     Stale = [Name || L <- Lines,
                      Name <- [extract_ue_tun_name(L)],
                      Name =/= undefined],
@@ -1511,10 +1533,14 @@ tun_ip_from_route(Name) ->
     %% (not in main), so query that table (id derived from the TEID) and
     %% ignore its default route.
     Table = legacy_ue_route_table(teid_from_tun_name(Name)),
-    Cmd = lists:flatten(io_lib:format(
-        "ip route show table ~B dev ~s 2>/dev/null "
-        "| grep -v default | head -1 | awk '{print $1}'", [Table, Name])),
-    Raw = string:trim(os:cmd(Cmd)),
+    {_, Out} = epdg_exec:cmd(io_lib:format("ip route show table ~B dev ~s",
+                                           [Table, Name])),
+    Routes = [L || L <- string:lexemes(binary_to_list(Out), "\n"),
+                   string:find(L, "default") =:= nomatch],
+    Raw = case Routes of
+        [First | _] -> hd(string:lexemes(First, " \t") ++ [""]);
+        []          -> ""
+    end,
     case parse_route_ip(Raw) of
         {ok, Ip} -> Ip;
         _        -> undefined

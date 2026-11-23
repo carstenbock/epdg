@@ -289,18 +289,18 @@ nft_script("") ->
 nft_script(Script) ->
     File = filename:join(tmp_dir(), "epdg-nft-" ++ integer_to_list(erlang:unique_integer([positive]))),
     ok = file:write_file(File, Script),
-    Out = os:cmd("nft -f " ++ File ++ " 2>&1"),
+    {_, Out} = epdg_exec:run("nft", ["-f", File]),
     _ = file:delete(File),
     case Out of
-        "" -> ok;
-        _ -> {error, string:trim(Out)}
+        <<>> -> ok;
+        _ -> {error, string:trim(binary_to_list(Out))}
     end.
 
 tmp_dir() ->
     case os:getenv("TMPDIR") of false -> "/tmp"; D -> D end.
 
 drops(Table) ->
-    Out = os:cmd("nft list chain inet " ++ Table ++ " pre 2>&1"),
+    {_, Out} = epdg_exec:run("nft", ["list", "chain", "inet", Table, "pre"]),
     case re:run(Out, "counter packets ([0-9]+) bytes [0-9]+ drop",
                 [{capture, all_but_first, list}]) of
         {match, [N]} -> {ok, list_to_integer(N)};
