@@ -228,6 +228,9 @@ Empty/unset values fall back to the defaults below.
 | `EPDG_MOBIKE_RR_CHECK` | `true` | Require a COOKIE2 echo from the new outer address before moving kernel SAs |
 | `EPDG_MOBIKE_RR_TIMEOUT` | `3000` | Per-probe wait for the COOKIE2 echo (ms) |
 | `EPDG_MOBIKE_RR_RETRIES` | `2` | COOKIE2 probe retransmits before abandoning the move |
+| `EPDG_DEVICE_IDENTITY_REQUEST` | `false` | Ask every UE for its IMEI with N(DEVICE_IDENTITY) during IKE_AUTH (TS 24.302 clause 7.4.1.1) |
+| `EPDG_LI_SOCKET` | (empty) | Unix socket of the lawful-interception sidecar for the tunnel events; empty: none |
+| `EPDG_LI_EPDG_IP` | (empty) | The address the UEs reach the ePDG on, for the records; empty: the IKE bind address |
 
 ### IKEv2 Redirect (RFC 5685)
 

@@ -257,6 +257,9 @@ init() ->
     %% on-path attacker cannot redirect the IPsec SAs. Disable only for
     %% interop debugging with a non-conformant UE.
     set_from_env_bool("EPDG_MOBIKE_RR_CHECK", mobike_rr_check, true),
+    %% Ask every UE for its IMEI with N(DEVICE_IDENTITY) during IKE_AUTH
+    %% (TS 24.302 clause 7.4.1.1). Off by default.
+    set_from_env_bool("EPDG_DEVICE_IDENTITY_REQUEST", device_identity_request, false),
     set_from_env_int("EPDG_MOBIKE_RR_TIMEOUT", mobike_rr_timeout, 3000),
     set_from_env_int("EPDG_MOBIKE_RR_RETRIES", mobike_rr_retries, 2),
 

@@ -13,6 +13,7 @@
          decode_nonce_payload/1, encode_nonce_payload/1,
          encode_notify_payload/4,
          encode_redirect_notify_data/3, decode_redirect_notify_data/1,
+         encode_device_identity_request/1, decode_device_identity/1,
          parse_redirect_target/1,
          encode_delete_ike_payload/0,
          encode_cert_payload/1, encode_auth_payload/2,
@@ -549,6 +550,27 @@ encode_nonce_payload(Nonce) -> Nonce.
 encode_notify_payload(ProtocolId, NotifyType, SPI, Data) ->
     SPISize = byte_size(SPI),
     <<ProtocolId:8, SPISize:8, NotifyType:16, SPI/binary, Data/binary>>.
+
+%% DEVICE_IDENTITY notification data (3GPP TS 24.302 clause 8.2.9.2):
+%%   Length (2 octets, of what follows), Identity Type (1 octet: 1 IMEI,
+%%   2 IMEISV), Identity Value (the digits, two per octet, the first in the
+%%   low half; a last half octet is filled with 1111).
+%% The ePDG asks with an empty Identity Value; the UE answers with the
+%% digits in its next IKE_AUTH request.
+-spec encode_device_identity_request(imei | imeisv) -> binary().
+encode_device_identity_request(imei)   -> <<1:16, 1:8>>;
+encode_device_identity_request(imeisv) -> <<1:16, 2:8>>.
+
+-spec decode_device_identity(binary()) ->
+          {imei | imeisv, binary()} | request | error.
+decode_device_identity(<<_Len:16, _:6, Type:2, Value/binary>>)
+  when Type =:= 1; Type =:= 2 ->
+    case << <<(D + $0)>> || <<B:4, A:4>> <= Value, D <- [A, B], D < 10 >> of
+        <<>>   -> request;
+        Digits -> {case Type of 1 -> imei; 2 -> imeisv end, Digits}
+    end;
+decode_device_identity(_) ->
+    error.
 
 %% REDIRECT / REDIRECT_SUPPORTED / REDIRECT_FROM notification data
 %% (RFC 5685 §6):

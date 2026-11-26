@@ -23,3 +23,25 @@ message_test() ->
 %% A session without a subscriber (not authenticated yet) is not a tunnel.
 no_subscriber_test() ->
     ?assertEqual(undefined, epdg_li_feed:message(up, (info())#{imsi => null}, 0)).
+
+%% TS 24.302 clause 8.2.9.2. The ePDG asks with an empty value; what a UE
+%% answers must come out as the digits of its IMEI, whichever of the two
+%% forms it sends, so that a device can be found by them.
+device_identity_test() ->
+    ?assertEqual(<<1:16, 1>>, epdg_ikev2_codec:encode_device_identity_request(imei)),
+    ?assertEqual(request, epdg_ikev2_codec:decode_device_identity(<<1:16, 1>>)),
+    %% IMEI 356938035643809: 15 digits, the last half octet filled
+    Imei = <<16#53, 16#96, 16#83, 16#30, 16#65, 16#34, 16#08, 16#f9>>,
+    ?assertEqual({imei, <<"356938035643809">>},
+                 epdg_ikev2_codec:decode_device_identity(<<9:16, 1, Imei/binary>>)),
+    ImeiSv = <<16#53, 16#96, 16#83, 16#30, 16#65, 16#34, 16#08, 16#21>>,
+    ?assertEqual({imeisv, <<"3569380356438012">>},
+                 epdg_ikev2_codec:decode_device_identity(<<9:16, 2, ImeiSv/binary>>)),
+    ?assertEqual(error, epdg_ikev2_codec:decode_device_identity(<<1:16, 3, 1, 2>>)),
+    ?assertEqual(error, epdg_ikev2_codec:decode_device_identity(<<>>)).
+
+%% A session with a device identity tells it to the sidecar.
+message_with_imei_test() ->
+    {epdg_tunnel, up, Tunnel} =
+        binary_to_term(epdg_li_feed:message(up, (info())#{imei => <<"356938035643809">>}, 1)),
+    ?assertEqual(<<"356938035643809">>, maps:get(imei, Tunnel)).

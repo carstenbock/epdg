@@ -53,6 +53,8 @@
 -define(N_MOBIKE_SUPPORTED,    16396).
 -define(N_UPDATE_SA_ADDRESSES, 16400).
 -define(N_COOKIE2,             16401).
+%% 3GPP TS 24.302 clause 8.1.2.3 / 8.2.9.2.
+-define(N_DEVICE_IDENTITY,     41101).
 
 %% IKEv2 Redirect notify message types (RFC 5685 §9).
 -define(N_REDIRECT_SUPPORTED, 16406).
@@ -111,6 +113,10 @@
     ue_nai           :: binary() | undefined,
     %% DPD consecutive failure counter (RFC 7296 §2.4)
     dpd_failures     :: non_neg_integer(),
+    %% IMEI or IMEISV digits from the UE's N(DEVICE_IDENTITY), and whether
+    %% the ePDG asked for it (TS 24.302 clause 7.4.1.1).
+    imei             :: binary() | undefined,
+    device_identity_asked = false :: boolean(),
     %% True once the UE advertised N(MOBIKE_SUPPORTED) in IKE_AUTH and we
     %% confirmed it (RFC 4555 §3.1). Gates UPDATE_SA_ADDRESSES handling.
     mobike           :: boolean(),
@@ -1748,7 +1754,8 @@ handle_ike_auth_eap(Header, RawData,
                 {ok, #{payloads := InnerPayloads} = Decoded} ->
                     mirror_in(Header, Decoded, Data),
                     dispatch_ike_auth_cont(MsgId, InFlags, InnerPayloads,
-                                           ISPI, RSPI, Data)
+                                           ISPI, RSPI,
+                                           note_device_identity(InnerPayloads, Data))
             end
     end.
 
@@ -1938,13 +1945,14 @@ maybe_put_ue_local_ip(Map, _)                    -> Map.
 %% Build the read-only JSON-friendly snapshot returned by get_info/1.
 %% `peer_ip'/`peer_port' are the UE's real outer source address on SWu.
 session_info(State, #data{peer_ip = PeerIP, peer_port = PeerPort,
-                          imsi = IMSI, apn = Apn, ue_nai = UeNai,
+                          imsi = IMSI, imei = Imei, apn = Apn, ue_nai = UeNai,
                           responder_spi = RSPI, initiator_spi = ISPI,
                           ue_inner_ip = InnerIP, ue_inner_ip6 = InnerIP6,
                           mobike = Mobike,
                           swm_session_id = SwmSessionId}) ->
     #{state          => State,
       imsi           => null_or_bin(IMSI),
+      imei           => null_or_bin(Imei),
       nai            => null_or_bin(UeNai),
       apn            => null_or_bin(Apn),
       peer_ip        => fmt_addr(PeerIP),
@@ -3017,7 +3025,7 @@ send_ike_notify_and_stop(MsgId, InFlags, ISPI, RSPI, NotifyType,
 
 send_eap_to_ue(EapOut, MsgId, InFlags, ISPI, RSPI,
                #data{keys_params = KeyParams, ike_keys = Keys,
-                     peer_ip = PeerIP, peer_port = PeerPort} = Data) ->
+                     peer_ip = PeerIP, peer_port = PeerPort} = Data0) ->
     EapBin = epdg_ikev2_codec:encode_eap_payload(EapOut),
     RespFlags = (InFlags band (bnot 16#08)) bor 16#20,
     Hdr = #{initiator_spi     => ISPI,
@@ -3025,19 +3033,20 @@ send_eap_to_ue(EapOut, MsgId, InFlags, ISPI, RSPI,
             exchange_type_raw => 35,
             flags             => RespFlags,
             message_id        => MsgId},
-    InnerChain = [{eap, EapBin}],
-    case encrypt_and_mirror(KeyParams, Keys, Hdr, InnerChain, Data) of
+    {Ask, Data1} = device_identity_request(Data0),
+    InnerChain = [{eap, EapBin} | Ask],
+    case encrypt_and_mirror(KeyParams, Keys, Hdr, InnerChain, Data1) of
         {ok, RespBytes} ->
             catch epdg_ikev2_listener:send(PeerIP, PeerPort, RespBytes),
             logger:info("IKE_AUTH(cont) sent EAP relay (~p bytes) "
                         "MsgId=~B peer=~p:~p",
                         [byte_size(RespBytes), MsgId, PeerIP, PeerPort]),
-            Data#data{ike_auth_last_resp = RespBytes,
+            Data1#data{ike_auth_last_resp = RespBytes,
                       ike_auth_last_msg_id = MsgId};
         {error, EErr} ->
             logger:warning("IKE_AUTH(cont) encrypt of relay-EAP failed: ~p",
                            [EErr]),
-            Data
+            Data1
     end.
 
 send_eap_failure_and_stop(MsgId, InFlags, ISPI, RSPI, Data) ->
@@ -3408,6 +3417,34 @@ eap_only_auth_label(false, InnerPayloads) ->
     case find_notify(?N_EAP_ONLY_AUTHENTICATION, InnerPayloads) of
         true  -> "cert (eap-only offered, disabled by config)";
         false -> "cert"
+    end.
+
+%% TS 24.302 clause 7.4.1.1: the ePDG asks for the device identity with an
+%% N(DEVICE_IDENTITY) that has no value, in the IKE_AUTH response that
+%% carries the first EAP request; once per IKE SA. Off unless
+%% EPDG_DEVICE_IDENTITY_REQUEST is set. A UE that does not know the
+%% notification ignores it (a status type, RFC 7296 §3.10.1).
+device_identity_request(#data{device_identity_asked = false, imei = undefined} = Data) ->
+    case epdg_config:get(device_identity_request, false) of
+        true ->
+            Notify = epdg_ikev2_codec:encode_notify_payload(
+                       0, ?N_DEVICE_IDENTITY, <<>>,
+                       epdg_ikev2_codec:encode_device_identity_request(imei)),
+            {[{notify, Notify}], Data#data{device_identity_asked = true}};
+        _ ->
+            {[], Data}
+    end;
+device_identity_request(Data) ->
+    {[], Data}.
+
+%% The IMEI or IMEISV of an N(DEVICE_IDENTITY) the UE sent, asked or not.
+note_device_identity(Payloads, Data) ->
+    case [epdg_ikev2_codec:decode_device_identity(Body)
+          || #{type := notify,
+               data := <<_Proto:8, SPISize:8, ?N_DEVICE_IDENTITY:16,
+                         _SPI:SPISize/binary, Body/binary>>} <- Payloads] of
+        [{_Type, Digits} | _] -> Data#data{imei = Digits};
+        _ -> Data
     end.
 
 %% Scan ALL notify payloads for a given message type (RFC 7296 §3.10).
