@@ -57,6 +57,12 @@ init([]) ->
           start => {epdg_ikev2_trace, start_link, []},
           restart => permanent, shutdown => 5000, type => worker},
 
+        %% Tunnel events for the lawful-interception sidecar (idle without
+        %% EPDG_LI_SOCKET). Before the UE supervisor: the FSMs cast to it.
+        #{id => epdg_li_feed,
+          start => {epdg_li_feed, start_link, []},
+          restart => permanent, shutdown => 5000, type => worker},
+
         %% Opt-in Redis session store (start_link returns `ignore' when
         %% EPDG_SESSION_STORE_ENABLED is false).
         #{id => epdg_session_store,

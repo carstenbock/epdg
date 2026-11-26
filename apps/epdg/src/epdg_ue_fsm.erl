@@ -292,13 +292,18 @@ init(#{peer_ip := PeerIP, peer_port := PeerPort} = _Ctx) ->
         ike_auth_last_msg_id = undefined
     }}.
 
-terminate(Reason, _State, #data{responder_spi = RSPI, imsi = IMSI,
+terminate(Reason, State, #data{responder_spi = RSPI, imsi = IMSI,
                                   peer_ip = PeerIP, initiator_spi = ISPI,
                                   child_sa = ChildSA, pgw_session = PGW,
                                   ue_nai = UeNai, ue_inner_ip = UeInnerIp,
                                   ue_inner_ip6 = UeInnerIp6,
                                   swm_session_id = SwmSessionId,
-                                  swm_dest_host  = SwmDestHost}) ->
+                                  swm_dest_host  = SwmDestHost} = Data) ->
+    %% Lawful interception: the end of a tunnel that was up.
+    case State of
+        established -> epdg_li_feed:tunnel(down, session_info(established, Data));
+        _ -> ok
+    end,
     %% Tear down the kernel data plane for this session. Delete SAs by the
     %% full (src,dst,proto,spi) tuple — the SPI-only `deleteall` path does
     %% not reliably match espinudp SAs, which is why stale SAs accumulated
@@ -627,6 +632,7 @@ established(enter, _OldState, #data{responder_spi = RSPI, imsi = IMSI,
     claim_session_ebis(Data),
     logger:info("Tunnel established IMSI=~p RSPI=~.16B", [IMSI, RSPI]),
     epdg_metrics:inc(ike_tunnels_established_total),
+    epdg_li_feed:tunnel(up, session_info(established, Data)),
     %% Persist the full session snapshot (no-op unless the session store
     %% is enabled) so a pod crash can restore this session.
     maybe_store_session(Data),
@@ -3516,6 +3522,7 @@ do_mobike_dataplane_move(OldIP, NewIP, NewPort,
             install_child_sas(NewIP, NewPort, PeerSPI, RespSPI, Suite,
                               Ei, Ai, Er, Ar, InnerIp, InnerIp6),
             epdg_metrics:inc(mobike_update_total),
+            epdg_li_feed:tunnel(moved, session_info(established, Data)),
             %% The UE's outer address/port changed — re-persist so a
             %% restore rebuilds the SAs against the CURRENT endpoint.
             maybe_store_session(Data),

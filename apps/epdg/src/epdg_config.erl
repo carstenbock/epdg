@@ -64,6 +64,11 @@ init() ->
     %% (IMSI, NAI), so it binds to loopback by default. Widening the bind
     %% address exports IMSIs to the network.
     set_from_env_bool("EPDG_IKE_TRACE_ENABLE", ike_trace_enable, false),
+    %% Lawful interception (ADR-0054): Unix socket of the li-x2x3-forwarder
+    %% sidecar for the tunnel events (epdg_li_feed); empty: none. And the
+    %% address the UEs reach this ePDG on, for the records.
+    set_from_env("EPDG_LI_SOCKET", li_socket, ""),
+    set_from_env("EPDG_LI_EPDG_IP", li_epdg_ip, ""),
     set_from_env_int("EPDG_IKE_TRACE_PORT", ike_trace_port, 19500),
     set_from_env("EPDG_IKE_TRACE_BIND_ADDR", ike_trace_bind_addr, "127.0.0.1"),
     set_ike_trace_local_addrs(),
