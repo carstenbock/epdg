@@ -16,6 +16,8 @@
          encode_device_identity_request/1, decode_device_identity/1,
          parse_redirect_target/1,
          encode_delete_ike_payload/0,
+         encode_delete_esp_payload/1, decode_delete_payload/1,
+         child_dh_groups/2, is_supported_dh/1,
          encode_cert_payload/1, encode_auth_payload/2,
          encode_certreq_payload/1,
          encode_id_payload/2, decode_id_payload/1,
@@ -636,6 +638,24 @@ parse_redirect_target(Target) when is_list(Target) ->
 encode_delete_ike_payload() ->
     <<1:8, 0:8, 0:16>>.
 
+%% Delete payload for ESP Child SAs: Protocol ID = 3, SPI Size = 4, the
+%% SPIs of the sender's INBOUND SAs (RFC 7296 §1.4.1, §3.11).
+-spec encode_delete_esp_payload([non_neg_integer()]) -> binary().
+encode_delete_esp_payload(Spis) ->
+    <<3:8, 4:8, (length(Spis)):16, << <<S:32>> || S <- Spis >>/binary>>.
+
+%% What a Delete payload deletes: the IKE SA, or ESP SAs by the sender's
+%% inbound SPIs. AH is not used on SWu.
+-spec decode_delete_payload(binary()) ->
+          ike | {esp, [non_neg_integer()]} | {error, term()}.
+decode_delete_payload(<<1:8, _SpiSize:8, _Num:16, _/binary>>) ->
+    ike;
+decode_delete_payload(<<3:8, 4:8, Num:16, Spis/binary>>)
+  when byte_size(Spis) =:= Num * 4 ->
+    {esp, [S || <<S:32>> <= Spis]};
+decode_delete_payload(_) ->
+    {error, invalid_delete_payload}.
+
 %%====================================================================
 %% Identification payload (RFC 7296 §3.5) — used for IDi and IDr
 %%
@@ -890,6 +910,27 @@ decode_child_sa_payload(Data) ->
         E -> E
     end.
 
+%% Diffie-Hellman group ids of ESP proposal number PN in a Child SA
+%% payload body, in the initiator's order; 0 is NONE. Only looked at for
+%% CREATE_CHILD_SA: in IKE_AUTH a Child SA never has its own key exchange
+%% (RFC 7296 §1.2).
+-spec child_dh_groups(binary(), non_neg_integer()) -> [non_neg_integer()].
+child_dh_groups(Data, PN) ->
+    case decode_sa_payload(Data) of
+        {ok, Proposals} ->
+            case [T || #{protocol_id := 3, number := N,
+                         transforms_data := T} <- Proposals, N =:= PN] of
+                [TData | _] ->
+                    case decode_transforms(TData) of
+                        {ok, Transforms} ->
+                            [Id || #{type := dh, id := Id} <- Transforms];
+                        _ -> []
+                    end;
+                [] -> []
+            end;
+        _ -> []
+    end.
+
 pick_child_proposal([]) -> {error, no_esp_proposal};
 pick_child_proposal([#{protocol_id := 3, spi := SPI,
                         transforms_data := TData,
@@ -973,12 +1014,17 @@ child_integ_key_len(_)            -> 0.
 -spec encode_child_sa_response(map()) -> binary().
 encode_child_sa_response(#{proposal_number := PN,
                             encr := Encr, integ := Integ,
-                            esn := Esn, responder_spi := RSPI}) ->
+                            esn := Esn, responder_spi := RSPI} = Suite) ->
     Transforms =
         [Encr] ++
         case Integ of
             none -> [];
             I    -> [I]
+        end ++
+        %% Only set for a CREATE_CHILD_SA with a key exchange (PFS).
+        case maps:get(dh, Suite, none) of
+            none -> [];
+            DH   -> [DH]
         end ++
         [Esn],
     TransformsBin = encode_transforms(Transforms),

@@ -11,7 +11,8 @@
          dh_generate/1, dh_compute/3, dh_pub_len/1,
          prf/3, prf_plus/4,
          derive_ike_keys/4, apply_ppk/3,
-         derive_child_keys/5,
+         derive_child_keys/5, derive_child_keys/6,
+         derive_rekeyed_ike_keys/6,
          encrypt_sk/4, decrypt_sk/4,
          encode_encrypted_message/5, decode_encrypted_message/4,
          derive_aka_prime_keys/4,
@@ -82,12 +83,10 @@ dh_generate(16) ->
     modp_generate(dh_group16_prime());
 dh_generate(19) ->
     %% ECP 256 (RFC 5903)
-    {Pub, Priv} = crypto:generate_key(ecdh, secp256r1),
-    {Pub, Priv};
+    ecp_generate(secp256r1);
 dh_generate(20) ->
     %% ECP 384 (RFC 5903)
-    {Pub, Priv} = crypto:generate_key(ecdh, secp384r1),
-    {Pub, Priv};
+    ecp_generate(secp384r1);
 dh_generate(31) ->
     %% Curve25519 (RFC 8031)
     {Pub, Priv} = crypto:generate_key(ecdh, x25519),
@@ -107,13 +106,26 @@ dh_compute(15, PeerPub, MyPriv) ->
 dh_compute(16, PeerPub, MyPriv) ->
     modp_compute(dh_group16_prime(), PeerPub, MyPriv);
 dh_compute(19, PeerPub, MyPriv) ->
-    crypto:compute_key(ecdh, PeerPub, MyPriv, secp256r1);
+    ecp_compute(secp256r1, 64, PeerPub, MyPriv);
 dh_compute(20, PeerPub, MyPriv) ->
-    crypto:compute_key(ecdh, PeerPub, MyPriv, secp384r1);
+    ecp_compute(secp384r1, 96, PeerPub, MyPriv);
 dh_compute(31, PeerPub, MyPriv) ->
     crypto:compute_key(ecdh, PeerPub, MyPriv, x25519);
 dh_compute(_, _, _) ->
     error(unsupported_dh_group).
+
+%% ECP groups (RFC 5903 §7): the KE public value is x | y, each of the
+%% length of the prime, without the 0x04 octet of the uncompressed point
+%% encoding that OTP's crypto uses; the shared secret is the x coordinate
+%% alone, which is what crypto:compute_key/4 returns.
+ecp_generate(Curve) ->
+    {<<4, XY/binary>>, Priv} = crypto:generate_key(ecdh, Curve),
+    {XY, Priv}.
+
+ecp_compute(Curve, Len, PeerPub, MyPriv) when byte_size(PeerPub) =:= Len ->
+    crypto:compute_key(ecdh, <<4, PeerPub/binary>>, MyPriv, Curve);
+ecp_compute(_Curve, _Len, _PeerPub, _MyPriv) ->
+    error(invalid_ke_length).
 
 %% MODP groups use generator 2. OTP's crypto returns unsigned big-endian
 %% integers with leading zero bytes stripped, but RFC 7296 requires both
@@ -133,16 +145,16 @@ pad_to(Bin, Len) when byte_size(Bin) >= Len -> Bin;
 pad_to(Bin, Len) -> <<0:((Len - byte_size(Bin)) * 8), Bin/binary>>.
 
 %% Expected KE public-value length per DH group: MODP values are exactly
-%% the modulus length (RFC 7296 §3.4), X25519 is 32 bytes (RFC 8031).
-%% ECP groups 19/20 return `any' — the current implementation exchanges
-%% OTP's 0x04-prefixed point encoding, so their on-wire length is not
-%% pinned here.
+%% the modulus length (RFC 7296 §3.4), X25519 is 32 bytes (RFC 8031),
+%% ECP values are x | y (RFC 5903 §7).
 -spec dh_pub_len(non_neg_integer()) -> pos_integer() | any.
 dh_pub_len(2)  -> 128;
 dh_pub_len(5)  -> 192;
 dh_pub_len(14) -> 256;
 dh_pub_len(15) -> 384;
 dh_pub_len(16) -> 512;
+dh_pub_len(19) -> 64;
+dh_pub_len(20) -> 96;
 dh_pub_len(31) -> 32;
 dh_pub_len(_)  -> any.
 
@@ -222,14 +234,28 @@ prf_plus_loop(PRF, Key, Seed, Needed, Acc, Prev, N) ->
 %%====================================================================
 
 -spec derive_ike_keys(binary(), binary(), binary(), map()) -> map().
-derive_ike_keys(SharedSecret, NonceI, NonceR, #{prf := PRF,
-                                                 enc_key_len := EncKeyLen,
-                                                 integ_key_len := IntegKeyLen,
-                                                 prf_key_len := PRFKeyLen,
-                                                 spi_i := SPIiBin,
-                                                 spi_r := SPIrBin}) ->
+derive_ike_keys(SharedSecret, NonceI, NonceR, #{prf := PRF} = Params) ->
     SKEYSEED = prf(PRF, skeyseed_key(PRF, NonceI, NonceR), SharedSecret),
+    expand_skeyseed(SKEYSEED, NonceI, NonceR, Params).
 
+%% RFC 7296 §2.18: keys of an IKE SA that replaces another one.
+%%   SKEYSEED = prf(SK_d (old), g^ir (new) | Ni | Nr)
+%% with the PRF of the OLD IKE SA; the seven keys are then expanded with
+%% the PRF of the NEW one, as for an initial IKE SA. SK_d (old) carries a
+%% PPK of the old IKE SA into the new one (RFC 8784 §3).
+-spec derive_rekeyed_ike_keys(atom(), binary(), binary(), binary(), binary(),
+                              map()) -> map().
+derive_rekeyed_ike_keys(OldPRF, OldSK_d, SharedSecret, NonceI, NonceR, Params) ->
+    SKEYSEED = prf(OldPRF, OldSK_d,
+                   <<SharedSecret/binary, NonceI/binary, NonceR/binary>>),
+    expand_skeyseed(SKEYSEED, NonceI, NonceR, Params).
+
+expand_skeyseed(SKEYSEED, NonceI, NonceR, #{prf := PRF,
+                                            enc_key_len := EncKeyLen,
+                                            integ_key_len := IntegKeyLen,
+                                            prf_key_len := PRFKeyLen,
+                                            spi_i := SPIiBin,
+                                            spi_r := SPIrBin}) ->
     Needed = PRFKeyLen + IntegKeyLen + EncKeyLen +
              PRFKeyLen + IntegKeyLen + EncKeyLen + PRFKeyLen,
 
@@ -281,6 +307,14 @@ derive_child_keys(PRF, SK_d, NonceI, NonceR, Needed) ->
     Seed = <<NonceI/binary, NonceR/binary>>,
     KeyMat = prf_plus(PRF, SK_d, Seed, Needed),
     #{key_material => KeyMat}.
+
+%% RFC 7296 §2.17 with a new Diffie-Hellman exchange (PFS):
+%%   KEYMAT = prf+(SK_d, g^ir (new) | Ni | Nr)
+-spec derive_child_keys(atom(), binary(), binary(), binary(), binary(),
+                        non_neg_integer()) -> map().
+derive_child_keys(PRF, SK_d, SharedSecret, NonceI, NonceR, Needed) ->
+    Seed = <<SharedSecret/binary, NonceI/binary, NonceR/binary>>,
+    #{key_material => prf_plus(PRF, SK_d, Seed, Needed)}.
 
 %%====================================================================
 %% SK encrypt/decrypt (RFC 7296 section 3.14)

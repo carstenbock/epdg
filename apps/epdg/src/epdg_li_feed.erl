@@ -100,7 +100,9 @@ message(Kind, #{imsi := Imsi, responder_spi := Spi, peer_ip := PeerIp} = Info, T
     Optional = [{apn, Apn} || #{apn := Apn} <- [Info], is_binary(Apn)]
         ++ [{imei, Imei} || #{imei := Imei} <- [Info], is_binary(Imei)]
         ++ [{inner, Inner} || Inner =/= []],
-    Tunnel = maps:merge(#{id => Spi, time => Time, imsi => Imsi, ue_ip => UeIp,
+    %% tunnel_id: the SPI the tunnel came up with; responder_spi changes
+    %% when the UE rekeys the IKE SA.
+    Tunnel = maps:merge(#{id => maps:get(tunnel_id, Info, Spi), time => Time, imsi => Imsi, ue_ip => UeIp,
                           ue_port => case maps:get(peer_port, Info, null) of
                                          P when is_integer(P) -> P;
                                          _ -> 0

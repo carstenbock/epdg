@@ -336,9 +336,41 @@ dh_pub_len_test() ->
     ?assertEqual(384, epdg_ikev2_crypto:dh_pub_len(15)),
     ?assertEqual(512, epdg_ikev2_crypto:dh_pub_len(16)),
     ?assertEqual(32,  epdg_ikev2_crypto:dh_pub_len(31)),
-    %% ECP groups keep OTP's prefixed point encoding; length not pinned.
-    ?assertEqual(any, epdg_ikev2_crypto:dh_pub_len(19)),
-    ?assertEqual(any, epdg_ikev2_crypto:dh_pub_len(20)).
+    %% ECP: x | y without the point-format octet (RFC 5903 §7).
+    ?assertEqual(64, epdg_ikev2_crypto:dh_pub_len(19)),
+    ?assertEqual(96, epdg_ikev2_crypto:dh_pub_len(20)).
+
+%% RFC 5903 §8.1, 256-bit random ECP group: the initiator's private key i,
+%% the responder's KE payload value grx | gry and the shared secret girx.
+%% The ePDG used to exchange OTP's 0x04-prefixed points (65 octets), which
+%% no other IKEv2 implementation accepts: an attach with group 19 or 20
+%% failed against strongSwan with "invalid DH public value size".
+ecp256_rfc5903_vector_test() ->
+    I   = hex("C88F01F510D9AC3F70A292DAA2316DE544E9AAB8AFE84049C62A9C57862D1433"),
+    GrX = hex("D12DFB5289C8D4F81208B70270398C342296970A0BCCB74C736FC7554494BF63"),
+    GrY = hex("56FBF3CA366CC23E8157854C13C58D6AAC23F046ADA30F8353E74F33039872AB"),
+    Shared = hex("D6840F6B42F6EDAFD13116E0E12565202FEF8E9ECE7DCE03812464D04B9442DE"),
+    ?assertEqual(Shared,
+                 epdg_ikev2_crypto:dh_compute(19, <<GrX/binary, GrY/binary>>, I)).
+
+ecp_public_value_is_x_and_y_only_test_() ->
+    [{lists:flatten(io_lib:format("group ~B", [G])),
+      fun() ->
+          {PubA, PrivA} = epdg_ikev2_crypto:dh_generate(G),
+          {PubB, PrivB} = epdg_ikev2_crypto:dh_generate(G),
+          ?assertEqual(Len, byte_size(PubA)),
+          ?assertEqual(epdg_ikev2_crypto:dh_compute(G, PubB, PrivA),
+                       epdg_ikev2_crypto:dh_compute(G, PubA, PrivB)),
+          %% The shared secret is the x coordinate alone.
+          ?assertEqual(Len div 2,
+                       byte_size(epdg_ikev2_crypto:dh_compute(G, PubB, PrivA))),
+          %% A value in OTP's point encoding is refused, not misread.
+          ?assertError(invalid_ke_length,
+                       epdg_ikev2_crypto:dh_compute(G, <<4, PubB/binary>>, PrivA))
+      end}
+     || {G, Len} <- [{19, 64}, {20, 96}]].
+
+hex(Str) -> binary:decode_hex(list_to_binary(Str)).
 
 %%====================================================================
 %% RFC 8784 PPK stage

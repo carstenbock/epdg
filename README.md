@@ -480,6 +480,11 @@ Served by Cowboy on `EPDG_API_PORT` (default 8080).
   to no PPK (`NO_PPK_AUTH`, mode `optional`), and attaches refused over the PPK.
   `epdg_qkd_key_requests_total` / `epdg_qkd_key_errors_total` — requests to the
   QKD key management entity and those that failed
+* `epdg_ike_rekey_total`, `epdg_child_sa_rekey_total` — rekeys of the IKE SA
+  and of the Child SA that a UE started and the ePDG answered;
+  `epdg_create_child_sa_rejected_total` — `CREATE_CHILD_SA` requests answered
+  with an error notify (a second Child SA, an unknown SA, no acceptable
+  proposal or group)
 * `epdg_ike_invalid_spi_sent_total` — unprotected INVALID_IKE_SPI answers to
   requests for an IKE SA this ePDG does not know (RFC 7296 §2.21.4), typically
   the UEs of the tunnels lost in a restart; at most 100 per second
@@ -579,8 +584,15 @@ program added there has to be added to `PROGRAMS` in `scripts/make-rootfs.sh`.
   running with the profile from the initial attach. AAA-initiated detach
   (SWm ASR) is honoured.
 * **Post-quantum preshared keys** (RFC 8784) protect the Child SA keys, not
-  the IKE SA: identities and the EAP exchange stay classically protected,
-  and there is no IKE SA rekey. Only `PPK_ID_FIXED`; one KME, no failover.
+  the first IKE SA: identities and the EAP exchange stay classically
+  protected. An IKE SA that the UE rekeys is derived from the PPK
+  (RFC 8784 §6); the ePDG does not start that rekey. Only `PPK_ID_FIXED`;
+  one KME, no failover.
+* **Rekeying is responder-only**: the ePDG answers the UE's `CREATE_CHILD_SA`
+  (rekey of the IKE SA, rekey of the Child SA with or without a new key
+  exchange) and never starts one, and it enforces no SA lifetime of its own.
+  A second Child SA is refused with `NO_ADDITIONAL_SAS`. Simultaneous rekeys
+  (RFC 7296 §2.8.1) cannot occur, since only the UE rekeys.
 * **No automated CT suite** yet; testing is currently manual / integration
   (IKEv2 against real UEs, GTP-C against Open5GS). Adding `rebar3 ct`
   coverage for the IKEv2 and Diameter codecs is a roadmap item.

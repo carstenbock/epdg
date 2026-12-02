@@ -28,6 +28,7 @@ full_snapshot() ->
       mobike => true,
       redirect_supported => false,
       ppk_id => <<2, "site-a">>,
+      tunnel_id => 16#0123456789abcdef,
       eap_next_id => 5,
       child_sa => #{spi_in => 16#05974942, spi_out => 16#c91f55b2,
                     suite => #{},

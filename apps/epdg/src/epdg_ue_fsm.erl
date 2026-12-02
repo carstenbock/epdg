@@ -38,7 +38,10 @@
          requested_apn/2, normalise_apn/2, apn_acceptable/1,
          response_idr/2, csr_reject_notify/1, with_linked_ebi/2,
          %% RFC 8784 PPK
-         ppk_offer/2, ppk_decide/5, notify_data/2, ppk_weak_suite/1]).
+         ppk_offer/2, ppk_decide/5, notify_data/2, ppk_weak_suite/1,
+         %% Rekeying (CREATE_CHILD_SA)
+         create_child_sa_kind/1, rekey_ike_params/1, rekey_child_params/1,
+         child_ke/2, delete_targets/1, child_reqid/1]).
 -endif.
 
 %% ?UE6_PREFIX_LEN: CFG_REPLY prefix length, XFRM inner selectors, handover
@@ -71,6 +74,14 @@
 -define(N_PPK_IDENTITY, 16436).
 -define(N_NO_PPK_AUTH,  16437).
 -define(N_AUTHENTICATION_FAILED, 24).
+%% CREATE_CHILD_SA (RFC 7296 §3.10.1)
+-define(N_INVALID_SYNTAX,       7).
+-define(N_NO_ADDITIONAL_SAS,   35).
+-define(N_CHILD_SA_NOT_FOUND,  44).
+-define(N_REKEY_SA,         16393).
+%% How long a rekeyed IKE SA or Child SA is kept for the UE's DELETE
+%% (and, for the IKE SA, for retransmits of the rekey request).
+-define(REKEY_OLD_SA_LINGER, 60000).
 %% TS 24.302 §8.1.2.2 Table 8.1.2.2-1 (private error notify types).
 -define(N_NO_APN_SUBSCRIPTION, 9002).
 -define(N_MAX_CONNECTION_REACHED, 8193).
@@ -210,7 +221,21 @@
     %% peer address re-pointed, but the kernel data-plane move is deferred
     %% until the UE echoes our COOKIE2 from the new address. Map of
     %% #{old_ip, new_ip, new_port, cookie, msg_id, retries}.
-    rr_pending :: map() | undefined
+    rr_pending :: map() | undefined,
+    %% Rekeying (RFC 7296 §2.8), see handle_create_child_sa/3.
+    %% Message ID and response bytes of the last CREATE_CHILD_SA request
+    %% answered on the current IKE SA, for retransmits.
+    ccsa_last :: {non_neg_integer(), binary()} | undefined,
+    %% Child SA pairs replaced by a rekey and not yet deleted by the UE;
+    %% same maps as child_sa.
+    old_child_sas = [] :: [map()],
+    %% The IKE SA replaced by a rekey until the UE deletes it:
+    %% #{rspi, ispi, keys_params, keys, ccsa_last}.
+    old_ike :: map() | undefined,
+    %% Responder SPI of the first IKE SA once the IKE SA was rekeyed: the
+    %% id of the tunnel towards lawful interception, which must not
+    %% change with a rekey.
+    tunnel_id :: non_neg_integer() | undefined
 }).
 
 %%====================================================================
@@ -316,7 +341,10 @@ terminate(Reason, State, #data{responder_spi = RSPI, imsi = IMSI,
                                   ue_nai = UeNai, ue_inner_ip = UeInnerIp,
                                   ue_inner_ip6 = UeInnerIp6,
                                   swm_session_id = SwmSessionId,
-                                  swm_dest_host  = SwmDestHost} = Data) ->
+                                  swm_dest_host  = SwmDestHost} = Data0) ->
+    %% SAs replaced by a rekey that the UE has not deleted yet.
+    Data = lists:foldl(fun release_old_child/2, drop_old_ike(Data0),
+                       Data0#data.old_child_sas),
     %% Lawful interception: the end of a tunnel that was up.
     case State of
         established -> epdg_li_feed:tunnel(down, session_info(established, Data));
@@ -334,7 +362,10 @@ terminate(Reason, State, #data{responder_spi = RSPI, imsi = IMSI,
             %% Release the reconciler's ESP-SPI claim only AFTER the
             %% kernel state is gone (release-last, mirrors the
             %% claim-first in install_child_sas).
-            catch epdg_ue_registry:unregister_esp_spis(SpiIn, SpiOut);
+            catch epdg_ue_registry:unregister_esp_spis(SpiIn, SpiOut),
+            %% After a Child SA rekey the policies' reqid is still claimed.
+            Reqid = child_reqid(ChildSA),
+            catch epdg_ue_registry:unregister_esp_spis(Reqid, Reqid);
         _ -> ok
     end,
     %% Release the PDN connection at the PGW (S2b Delete Session Request,
@@ -657,6 +688,11 @@ established(enter, _OldState, #data{responder_spi = RSPI, imsi = IMSI,
     Interval = epdg_config:get(dpd_interval, ?DPD_INTERVAL),
     {keep_state, Data, [{state_timeout, Interval, dpd}]};
 
+established(cast, {ikev2, #{responder_spi := OldRSPI} = Header, RawData, FromPort},
+            #data{old_ike = #{rspi := OldRSPI}} = Data) ->
+    %% For the IKE SA that a rekey replaced.
+    handle_old_ike_message(Header, RawData, refresh_peer_port(Data, FromPort));
+
 established(cast, {ikev2, #{exchange_type := informational, message_id := MsgId,
                            flags := Flags} = _Header, RawData, FromPort},
             #data{rr_pending = #{msg_id := MsgId}} = Data)
@@ -676,9 +712,13 @@ established(cast, {ikev2, #{exchange_type := informational, flags := Flags} = _H
 established(cast, {ikev2, #{exchange_type := informational} = Header, RawData, FromPort}, Data) ->
     handle_informational(Header, RawData, refresh_peer_port(Data, FromPort));
 
-established(cast, {ikev2, #{exchange_type := create_child_sa} = _Header, _RawData, FromPort}, Data) ->
-    %% MOBIKE or rekey
-    {keep_state, refresh_peer_port(Data, FromPort)};
+established(cast, {ikev2, #{exchange_type := create_child_sa, flags := Flags},
+                   _RawData, _FromPort}, Data)
+  when (Flags band 16#20) =/= 0 ->
+    %% A response: the ePDG never sends a CREATE_CHILD_SA request.
+    {keep_state, Data};
+established(cast, {ikev2, #{exchange_type := create_child_sa} = Header, RawData, FromPort}, Data) ->
+    handle_create_child_sa(Header, RawData, refresh_peer_port(Data, FromPort));
 
 established(cast, {ikev2, #{exchange_type := ike_auth, message_id := MsgId} = _Header,
                    _RawData, FromPort},
@@ -774,6 +814,16 @@ established({timeout, rr_check}, rr_timeout, #data{rr_pending = RR} = Data)
 established({timeout, rr_check}, rr_timeout, Data) ->
     %% Stale timer fired after the check already resolved — ignore.
     {keep_state, Data};
+
+%% The UE did not delete what it rekeyed: remove it without the UE.
+established({timeout, old_ike}, drop, Data) ->
+    {keep_state, drop_old_ike(Data)};
+established({timeout, {old_child, SpiIn}}, drop,
+            #data{old_child_sas = Olds} = Data) ->
+    case [O || #{spi_in := S} = O <- Olds, S =:= SpiIn] of
+        [Old | _] -> {keep_state, release_old_child(Old, Data)};
+        []        -> {keep_state, Data}
+    end;
 
 established(cast, {gtpc_bearer_request, Kind, Req}, Data) ->
     handle_bearer_request(Kind, Req, Data);
@@ -2105,6 +2155,7 @@ session_info(State, #data{peer_ip = PeerIP, peer_port = PeerPort,
                           responder_spi = RSPI, initiator_spi = ISPI,
                           ue_inner_ip = InnerIP, ue_inner_ip6 = InnerIP6,
                           mobike = Mobike, ppk_id = PpkId,
+                          tunnel_id = TunnelId,
                           swm_session_id = SwmSessionId}) ->
     #{state          => State,
       imsi           => null_or_bin(IMSI),
@@ -2120,6 +2171,12 @@ session_info(State, #data{peer_ip = PeerIP, peer_port = PeerPort,
       ppk            => PpkId =/= undefined,
       responder_spi  => fmt_spi(RSPI),
       initiator_spi  => fmt_spi(ISPI),
+      %% The responder SPI the tunnel came up with; an IKE SA rekey
+      %% changes responder_spi and initiator_spi, not this.
+      tunnel_id      => fmt_spi(case TunnelId of
+                                    undefined -> RSPI;
+                                    _ -> TunnelId
+                                end),
       swm_session_id => null_or_bin(SwmSessionId)}.
 
 fmt_addr(IP) when is_tuple(IP) -> list_to_binary(inet:ntoa(IP));
@@ -2846,10 +2903,19 @@ encode_ip6({A,B,C,D,E,F,G,H}) ->
 %% operator sees the failure via logs/metrics.
 %%--------------------------------------------------------------------
 
+install_child_sas(UeOuter, PeerPort, PeerSPI, RespSPI, Suite,
+                  SkEiChild, SkAiChild, SkErChild, SkArChild,
+                  UeInnerIp, UeInnerIp6) ->
+    install_child_sas(UeOuter, PeerPort, PeerSPI, RespSPI, Suite,
+                      SkEiChild, SkAiChild, SkErChild, SkArChild,
+                      UeInnerIp, UeInnerIp6, binary_to_int(RespSPI)).
+
+%% Reqid: the inbound SPI of the session's FIRST Child SA. A rekeyed
+%% Child SA keeps it, so the policies stay untouched (child_reqid/1).
 install_child_sas({U_A, U_B, U_C, U_D} = UeOuter, PeerPort, PeerSPI, RespSPI,
                    Suite,
                    SkEiChild, SkAiChild, SkErChild, SkArChild,
-                   UeInnerIp, UeInnerIp6) ->
+                   UeInnerIp, UeInnerIp6, Reqid) ->
     LocalOuter = local_outer_ip(),
     SpiInInt   = binary_to_int(RespSPI),
     SpiOutInt  = binary_to_int(PeerSPI),
@@ -2869,7 +2935,6 @@ install_child_sas({U_A, U_B, U_C, U_D} = UeOuter, PeerPort, PeerSPI, RespSPI,
     %% (src,dst) tuple is NOT unique per tunnel. The responder SPI we
     %% minted for this UE's inbound Child SA is unique, so we reuse it as
     %% the reqid that ties this UE's policy templates to its own SA pair.
-    Reqid = SpiInInt,
 
     %% Claim the ESP SA pair for this FSM BEFORE any kernel state exists
     %% (claim-first): the XFRM reconciler treats unclaimed kernel SAs as
@@ -2878,6 +2943,7 @@ install_child_sas({U_A, U_B, U_C, U_D} = UeOuter, PeerPort, PeerSPI, RespSPI,
     %% process for every install path (IKE_AUTH finalize, MOBIKE move,
     %% session restore).
     catch epdg_ue_registry:register_esp_spis(SpiInInt, SpiOutInt, self()),
+    catch epdg_ue_registry:register_esp_spis(Reqid, Reqid, self()),
 
     %% Idempotency WITHOUT collateral damage: remove only THIS UE's own
     %% prior SA pair (exact SPI + endpoint) before re-installing — e.g. on
@@ -3288,6 +3354,538 @@ eap_aka_subtype_name(13) -> "AKA-Client-Error";
 eap_aka_subtype_name(_)  -> "?".
 
 %%====================================================================
+%% CREATE_CHILD_SA (RFC 7296 §1.3, §2.8, §2.18), responder only
+%%
+%% The UE rekeys; the ePDG answers and never starts a rekey itself.
+%%   - SA with an IKE proposal: rekey of the IKE SA. The new IKE SA takes
+%%     over the Child SA and the whole session; the old one stays for the
+%%     UE's DELETE and for retransmits of this request (old_ike).
+%%   - N(REKEY_SA) and an ESP proposal: rekey of the Child SA, with or
+%%     without a new key exchange. The old SA pair stays in the kernel
+%%     until the UE deletes it (old_child_sas).
+%%   - an ESP proposal without N(REKEY_SA): a second Child SA. One PDN
+%%     connection has one Child SA on SWu, so NO_ADDITIONAL_SAS.
+%%====================================================================
+
+handle_create_child_sa(#{message_id := MsgId}, _RawData,
+                       #data{ccsa_last = {MsgId, Resp},
+                             peer_ip = PeerIP, peer_port = PeerPort} = Data) ->
+    %% RFC 7296 §2.1: a retransmitted request gets the same response. A
+    %% second run would derive other keys than the UE already uses.
+    catch epdg_ikev2_listener:send(PeerIP, PeerPort, Resp),
+    {keep_state, Data};
+handle_create_child_sa(#{message_id := MsgId}, _RawData,
+                       #data{ccsa_last = {Last, _}} = Data) when MsgId < Last ->
+    %% Older than the last request answered: a replay.
+    {keep_state, Data};
+handle_create_child_sa(#{message_id := MsgId} = Header, RawData,
+                       #data{keys_params = KeyParams, ike_keys = Keys,
+                             imsi = IMSI} = Data)
+  when is_map(KeyParams), is_map(Keys) ->
+    case epdg_ikev2_crypto:decode_encrypted_message(
+           KeyParams, Keys, initiator, RawData) of
+        {ok, #{payloads := Payloads} = Decoded} ->
+            mirror_in(Header, Decoded, Data),
+            case create_child_sa_kind(Payloads) of
+                rekey_ike ->
+                    rekey_ike_sa(MsgId, Payloads, Data);
+                {rekey_child, Spi} ->
+                    rekey_child_sa(MsgId, Spi, Payloads, Data);
+                new_child ->
+                    ccsa_reject(MsgId, ?N_NO_ADDITIONAL_SAS, 0, <<>>, <<>>,
+                                additional_child_sa, Data);
+                invalid ->
+                    ccsa_reject(MsgId, ?N_INVALID_SYNTAX, 0, <<>>, <<>>,
+                                invalid_syntax, Data)
+            end;
+        {error, Reason} ->
+            %% Not authentic: no response (RFC 7296 §2.21.2).
+            logger:warning("CREATE_CHILD_SA: decrypt failed: ~p IMSI=~p",
+                           [Reason, IMSI]),
+            {keep_state, Data}
+    end;
+handle_create_child_sa(_Header, _RawData, Data) ->
+    {keep_state, Data}.
+
+-spec create_child_sa_kind([map()]) ->
+          rekey_ike | {rekey_child, non_neg_integer()} | new_child | invalid.
+create_child_sa_kind(Payloads) ->
+    case epdg_ikev2_codec:find_payload(sa, Payloads) of
+        {ok, #{data := SaBody}} ->
+            case epdg_ikev2_codec:decode_sa_payload(SaBody) of
+                {ok, [#{protocol_id := 1} | _]} ->
+                    rekey_ike;
+                {ok, [#{protocol_id := 3} | _]} ->
+                    case rekey_sa_spi(Payloads) of
+                        undefined -> new_child;
+                        Spi       -> {rekey_child, Spi}
+                    end;
+                _ ->
+                    invalid
+            end;
+        error ->
+            invalid
+    end.
+
+%% SPI of the ESP SA named by N(REKEY_SA): the SPI the sender of the
+%% request expects in its inbound ESP packets (RFC 7296 §3.10), which is
+%% this side's outbound SPI.
+rekey_sa_spi(Payloads) ->
+    case [S || #{type := notify,
+                 data := <<3:8, 4:8, ?N_REKEY_SA:16, S:32, _/binary>>}
+                   <- Payloads] of
+        [Spi | _] -> Spi;
+        []        -> undefined
+    end.
+
+%% Send a CREATE_CHILD_SA response on the current IKE SA.
+ccsa_send(MsgId, Chain, #data{keys_params = KeyParams, ike_keys = Keys,
+                              initiator_spi = ISPI, responder_spi = RSPI,
+                              peer_ip = PeerIP, peer_port = PeerPort} = Data) ->
+    Hdr = #{initiator_spi     => ISPI,
+            responder_spi     => RSPI,
+            exchange_type_raw => 36,
+            flags             => 16#20,
+            message_id        => MsgId},
+    case encrypt_and_mirror(KeyParams, Keys, Hdr, Chain, Data) of
+        {ok, Bytes} = Ok ->
+            catch epdg_ikev2_listener:send(PeerIP, PeerPort, Bytes),
+            Ok;
+        {error, _} = Err ->
+            Err
+    end.
+
+ccsa_reject(MsgId, NotifyType, Proto, Spi, NotifyData, Reason,
+            #data{imsi = IMSI} = Data) ->
+    logger:notice("CREATE_CHILD_SA rejected IMSI=~p msg_id=~B: ~p "
+                  "(notify ~B)", [IMSI, MsgId, Reason, NotifyType]),
+    epdg_metrics:inc(create_child_sa_rejected_total),
+    Notify = epdg_ikev2_codec:encode_notify_payload(Proto, NotifyType, Spi,
+                                                     NotifyData),
+    case ccsa_send(MsgId, [{notify, Notify}], Data) of
+        {ok, Resp} -> ue_alive(Data#data{ccsa_last = {MsgId, Resp}});
+        {error, _} -> ue_alive(Data)
+    end.
+
+ccsa_reject_reason(MsgId, Reason, Data) ->
+    ccsa_reject(MsgId, notify_type_for_reason(Reason), 0, <<>>,
+                notify_data_for_reason(Reason), Reason, Data).
+
+%% The UE sent an authentic request: it is alive, DPD starts over.
+ue_alive(Data) ->
+    Interval = epdg_config:get(dpd_interval, ?DPD_INTERVAL),
+    {keep_state, Data#data{dpd_failures = 0},
+     [{state_timeout, Interval, dpd}]}.
+
+%%--------------------------------------------------------------------
+%% Rekey of the IKE SA (RFC 7296 §1.3.2, §2.18)
+%%--------------------------------------------------------------------
+
+rekey_ike_sa(MsgId, Payloads, Data) ->
+    case rekey_ike_params(Payloads) of
+        {ok, #{suite := Suite, peer_dh_pub := PeerPub, nonce_i := NonceI}} ->
+            #{dh := #{id := Group}} = Suite,
+            {DHPub, DHPriv} = epdg_ikev2_crypto:dh_generate(Group),
+            try epdg_ikev2_crypto:dh_compute(Group, PeerPub, DHPriv) of
+                Shared ->
+                    switch_ike_sa(MsgId, Suite, Group, DHPub, Shared, NonceI,
+                                  Data)
+            catch _:_ ->
+                ccsa_reject_reason(MsgId, invalid_syntax, Data)
+            end;
+        {error, Reason} ->
+            ccsa_reject_reason(MsgId, Reason, Data)
+    end.
+
+%% SA (one proposal that names the UE's new 8-octet IKE SPI), Ni and KEi.
+-spec rekey_ike_params([map()]) -> {ok, map()} | {error, term()}.
+rekey_ike_params(Payloads) ->
+    case epdg_ikev2_codec:find_payload(sa, Payloads) of
+        {ok, #{data := SaBody}} ->
+            case epdg_ikev2_codec:decode_sa_payload(SaBody) of
+                {ok, Proposals} ->
+                    case epdg_ikev2_codec:select_proposal(Proposals) of
+                        {ok, #{spi := <<NewISPI:64>>} = Suite}
+                          when NewISPI =/= 0 ->
+                            with_ke_and_nonce(Suite, Payloads);
+                        {ok, _NoSpi} ->
+                            {error, invalid_syntax};
+                        {error, _} ->
+                            {error, no_proposal_chosen}
+                    end;
+                {error, _} ->
+                    {error, invalid_syntax}
+            end;
+        error ->
+            {error, invalid_syntax}
+    end.
+
+switch_ike_sa(MsgId, Suite, Group, DHPub, Shared, NonceI,
+              #data{keys_params = #{prf := OldPRF} = OldKeyParams,
+                    ike_keys = #{sk_d := OldSKd} = OldKeys,
+                    initiator_spi = OldISPI, responder_spi = OldRSPI,
+                    imsi = IMSI, apn = Apn, peer_ip = PeerIP,
+                    tunnel_id = TunnelId0} = Data0) ->
+    #{spi := <<NewISPI:64>>} = Suite,
+    case epdg_ikev2_codec:keys_params_for_suite(Suite) of
+        {ok, KeyParams0} ->
+            NonceR  = epdg_ikev2_crypto:generate_nonce(),
+            NewRSPI = epdg_ikev2_crypto:generate_spi(),
+            NewKeyParams = KeyParams0#{spi_i => <<NewISPI:64>>,
+                                       spi_r => <<NewRSPI:64>>},
+            NewKeys = epdg_ikev2_crypto:derive_rekeyed_ike_keys(
+                        OldPRF, OldSKd, Shared, NonceI, NonceR, NewKeyParams),
+            Chain = [{sa, epdg_ikev2_codec:encode_sa_response(
+                            Suite#{spi => <<NewRSPI:64>>})},
+                     {nonce, NonceR},
+                     {ke, epdg_ikev2_codec:encode_ke_payload(Group, DHPub)}],
+            %% The response still belongs to the old IKE SA.
+            case ccsa_send(MsgId, Chain, Data0) of
+                {ok, Resp} ->
+                    %% An IKE SA replaced earlier and never deleted.
+                    Data1 = drop_old_ike(Data0),
+                    ok = epdg_ue_registry:register(NewRSPI, self(), IMSI, Apn),
+                    %% No IKE_SA_INIT retransmit can follow any more.
+                    catch epdg_ue_registry:unregister_initiator(PeerIP, OldISPI),
+                    Data2 = Data1#data{
+                        initiator_spi = NewISPI,
+                        responder_spi = NewRSPI,
+                        crypto_suite  = Suite,
+                        keys_params   = NewKeyParams,
+                        ike_keys      = NewKeys,
+                        %% Message IDs start again at 0 in both directions
+                        %% (RFC 7296 §2.2).
+                        message_id    = 0,
+                        ccsa_last     = undefined,
+                        ike_auth_last_resp   = undefined,
+                        ike_auth_last_msg_id = undefined,
+                        tunnel_id = case TunnelId0 of
+                                        undefined -> OldRSPI;
+                                        T -> T
+                                    end,
+                        old_ike = #{rspi => OldRSPI, ispi => OldISPI,
+                                    keys_params => OldKeyParams,
+                                    keys => OldKeys,
+                                    ccsa_last => {MsgId, Resp}}},
+                    %% The store is keyed by the responder SPI.
+                    maybe_store_session(Data2),
+                    catch epdg_session_store:delete_session(OldRSPI),
+                    epdg_metrics:inc(ike_rekey_total),
+                    logger:notice("IKE SA rekeyed IMSI=~p RSPI ~.16B -> ~.16B",
+                                  [IMSI, OldRSPI, NewRSPI]),
+                    Linger = {{timeout, old_ike},
+                              ?REKEY_OLD_SA_LINGER, drop},
+                    case Data2#data.rr_pending of
+                        #{old_ip := OldIP, new_ip := NewIP,
+                          new_port := NewPort} ->
+                            %% The COOKIE2 request went out on the old IKE
+                            %% SA; ask again on the new one.
+                            {keep_state, Data3, Actions} =
+                                start_rr_check(OldIP, NewIP, NewPort, Data2),
+                            {keep_state, Data3, [Linger | Actions]};
+                        _ ->
+                            {keep_state, Data4, Actions} = ue_alive(Data2),
+                            {keep_state, Data4, [Linger | Actions]}
+                    end;
+                {error, EncErr} ->
+                    logger:warning("IKE SA rekey: response not sent: ~p "
+                                   "IMSI=~p", [EncErr, IMSI]),
+                    {keep_state, Data0}
+            end;
+        {error, _} ->
+            ccsa_reject_reason(MsgId, no_proposal_chosen, Data0)
+    end.
+
+%% A request on the IKE SA that a rekey replaced. Only two are expected:
+%% a retransmit of the CREATE_CHILD_SA that rekeyed it, and the UE's
+%% DELETE of the old IKE SA (RFC 7296 §2.8). Neither touches the session.
+handle_old_ike_message(#{exchange_type := create_child_sa,
+                         message_id := MsgId, flags := Flags}, _RawData,
+                       #data{old_ike = #{ccsa_last := {MsgId, Resp}},
+                             peer_ip = PeerIP, peer_port = PeerPort} = Data)
+  when (Flags band 16#20) =:= 0 ->
+    catch epdg_ikev2_listener:send(PeerIP, PeerPort, Resp),
+    {keep_state, Data};
+handle_old_ike_message(#{exchange_type := informational,
+                         message_id := MsgId, flags := Flags} = Header,
+                       RawData,
+                       #data{old_ike = #{keys_params := KeyParams,
+                                         keys := Keys,
+                                         ispi := ISPI, rspi := RSPI},
+                             peer_ip = PeerIP, peer_port = PeerPort,
+                             imsi = IMSI} = Data)
+  when (Flags band 16#20) =:= 0 ->
+    case epdg_ikev2_crypto:decode_encrypted_message(
+           KeyParams, Keys, initiator, RawData) of
+        {ok, #{payloads := Payloads} = Decoded} ->
+            mirror_in(Header, Decoded, Data),
+            Hdr = #{initiator_spi     => ISPI,
+                    responder_spi     => RSPI,
+                    exchange_type_raw => 37,
+                    flags             => 16#20,
+                    message_id        => MsgId},
+            case encrypt_and_mirror(KeyParams, Keys, Hdr, [], Data) of
+                {ok, Bytes} ->
+                    catch epdg_ikev2_listener:send(PeerIP, PeerPort, Bytes);
+                _ -> ok
+            end,
+            case delete_targets(Payloads) of
+                ike ->
+                    logger:info("Old IKE SA ~.16B deleted by the UE after "
+                                "the rekey IMSI=~p", [RSPI, IMSI]),
+                    {keep_state, drop_old_ike(Data),
+                     [{{timeout, old_ike}, infinity, drop}]};
+                _ ->
+                    {keep_state, Data}
+            end;
+        {error, _} ->
+            {keep_state, Data}
+    end;
+handle_old_ike_message(_Header, _RawData, Data) ->
+    {keep_state, Data}.
+
+drop_old_ike(#data{old_ike = #{rspi := RSPI}} = Data) ->
+    catch epdg_ue_registry:unregister(RSPI),
+    Data#data{old_ike = undefined};
+drop_old_ike(Data) ->
+    Data.
+
+%%--------------------------------------------------------------------
+%% Rekey of the Child SA (RFC 7296 §1.3.3, §2.8, §2.17)
+%%--------------------------------------------------------------------
+
+rekey_child_sa(MsgId, RekeySpi, Payloads,
+               #data{child_sa = #{spi_out := RekeySpi} = OldCS,
+                     old_child_sas = Olds,
+                     keys_params = #{prf := PRF}, ike_keys = #{sk_d := SKd},
+                     peer_ip = PeerIP, peer_port = PeerPort,
+                     ue_inner_ip = InnerIp, ue_inner_ip6 = InnerIp6,
+                     imsi = IMSI} = Data0) ->
+    case rekey_child_params(Payloads) of
+        {ok, #{suite := Suite0, nonce_i := NonceI, ke := Ke}} ->
+            try child_key_exchange(Ke, Suite0) of
+                {KeChain, Shared, Suite} ->
+                    NonceR = epdg_ikev2_crypto:generate_nonce(),
+                    EncKeyLen = epdg_ikev2_codec:child_enc_key_len(
+                                  maps:get(encr, Suite)),
+                    IntegKeyLen = epdg_ikev2_codec:child_integ_key_len(
+                                    maps:get(integ, Suite, none)),
+                    #{key_material := KeyMat} =
+                        epdg_ikev2_crypto:derive_child_keys(
+                          PRF, SKd, Shared, NonceI, NonceR,
+                          2 * (EncKeyLen + IntegKeyLen)),
+                    {Ei, Ai, Er, Ar} =
+                        split_child_keymat(KeyMat, EncKeyLen, IntegKeyLen),
+                    RespSPI = new_esp_spi(),
+                    PeerSPI = maps:get(peer_spi, Suite),
+                    %% The policies keep pointing at the reqid of the first
+                    %% Child SA, so they stay as they are and both SA pairs
+                    %% match them while the old one still exists.
+                    Reqid = child_reqid(OldCS),
+                    %% Inbound first: the UE may send on the new SA as soon
+                    %% as it has the response (RFC 7296 §2.8).
+                    SrcMark = install_child_sas(
+                                PeerIP, PeerPort, PeerSPI, RespSPI, Suite,
+                                Ei, Ai, Er, Ar, InnerIp, InnerIp6, Reqid),
+                    RespSuite = Suite#{responder_spi => RespSPI},
+                    {UeTsi, UeTsr} = extract_ts_in(Payloads),
+                    Chain = [{sa, epdg_ikev2_codec:encode_child_sa_response(
+                                    RespSuite)},
+                             {nonce, NonceR}]
+                        ++ KeChain
+                        ++ [{tsi, encode_ts_or_default(UeTsi)},
+                            {tsr, encode_ts_or_default(UeTsr)}],
+                    NewCS = #{spi_in   => binary_to_int(RespSPI),
+                              spi_out  => binary_to_int(PeerSPI),
+                              suite    => RespSuite,
+                              src_mark => SrcMark,
+                              reqid    => Reqid,
+                              reinstall => #{peer_spi    => PeerSPI,
+                                             resp_spi    => RespSPI,
+                                             suite       => Suite,
+                                             sk_ei       => Ei,
+                                             sk_ai       => Ai,
+                                             sk_er       => Er,
+                                             sk_ar       => Ar,
+                                             ue_inner_ip => InnerIp,
+                                             ue_inner_ip6 => InnerIp6}},
+                    case ccsa_send(MsgId, Chain, Data0) of
+                        {ok, Resp} ->
+                            Data1 = Data0#data{child_sa = NewCS,
+                                               old_child_sas = [OldCS | Olds],
+                                               ccsa_last = {MsgId, Resp}},
+                            maybe_store_session(Data1),
+                            epdg_metrics:inc(child_sa_rekey_total),
+                            logger:notice(
+                              "Child SA rekeyed IMSI=~p spi_in 0x~8.16.0B -> "
+                              "0x~8.16.0B pfs=~p",
+                              [IMSI, maps:get(spi_in, OldCS),
+                               maps:get(spi_in, NewCS), Ke =/= none]),
+                            {keep_state, Data2, Actions} = ue_alive(Data1),
+                            {keep_state, Data2,
+                             [{{timeout, {old_child, maps:get(spi_in, OldCS)}},
+                               ?REKEY_OLD_SA_LINGER, drop}
+                              | Actions]};
+                        {error, EncErr} ->
+                            logger:warning("Child SA rekey: response not "
+                                           "sent: ~p IMSI=~p", [EncErr, IMSI]),
+                            delete_child_sas(PeerIP, NewCS),
+                            catch epdg_ue_registry:unregister_esp_spis(
+                                    maps:get(spi_in, NewCS),
+                                    maps:get(spi_out, NewCS)),
+                            {keep_state, Data0}
+                    end
+            catch _:_ ->
+                ccsa_reject_reason(MsgId, invalid_syntax, Data0)
+            end;
+        {error, Reason} ->
+            ccsa_reject_reason(MsgId, Reason, Data0)
+    end;
+rekey_child_sa(MsgId, RekeySpi, _Payloads, Data) ->
+    %% RFC 7296 §2.25: the SA named by N(REKEY_SA) does not exist (any
+    %% more), e.g. it was itself replaced already.
+    ccsa_reject(MsgId, ?N_CHILD_SA_NOT_FOUND, 3, <<RekeySpi:32>>, <<>>,
+                {child_sa_not_found, RekeySpi}, Data).
+
+%% The new ESP proposal, Ni and, with PFS, the key exchange. `ke' is
+%% none or {Group, PeerPublicValue}.
+-spec rekey_child_params([map()]) -> {ok, map()} | {error, term()}.
+rekey_child_params(Payloads) ->
+    {ok, #{data := SaBody}} = epdg_ikev2_codec:find_payload(sa, Payloads),
+    case epdg_ikev2_codec:decode_child_sa_payload(SaBody) of
+        {ok, #{proposal_number := PN, peer_spi := <<_:32>>} = Suite} ->
+            Offered = epdg_ikev2_codec:child_dh_groups(SaBody, PN),
+            case {epdg_ikev2_codec:find_payload(nonce, Payloads),
+                  child_ke(epdg_ikev2_codec:find_payload(ke, Payloads),
+                           Offered)} of
+                {{ok, #{data := NonceI}}, {ok, Ke}}
+                  when byte_size(NonceI) >= 16, byte_size(NonceI) =< 256 ->
+                    {ok, #{suite => Suite, nonce_i => NonceI, ke => Ke}};
+                {{ok, _}, {error, _} = Err} ->
+                    Err;
+                _ ->
+                    {error, invalid_syntax}
+            end;
+        _ ->
+            {error, no_proposal_chosen}
+    end.
+
+%% Which key exchange the rekey uses. `Offered' are the DH group ids of
+%% the chosen proposal (0 = NONE).
+-spec child_ke({ok, map()} | error, [non_neg_integer()]) ->
+          {ok, none | {non_neg_integer(), binary()}} | {error, term()}.
+child_ke(error, Offered) ->
+    case Offered =:= [] orelse lists:member(0, Offered) of
+        true  -> {ok, none};
+        %% The proposal demands a key exchange and none came.
+        false -> {error, invalid_syntax}
+    end;
+child_ke({ok, #{data := KeBody}}, Offered) ->
+    Supported = [G || G <- Offered, G =/= 0,
+                      epdg_ikev2_codec:is_supported_dh(#{id => G})],
+    case epdg_ikev2_codec:decode_ke_payload(KeBody) of
+        {ok, {Group, PeerPub}} ->
+            case {lists:member(Group, Supported), Supported} of
+                {true, _} ->
+                    Len = epdg_ikev2_crypto:dh_pub_len(Group),
+                    case Len =:= any orelse byte_size(PeerPub) =:= Len of
+                        true  -> {ok, {Group, PeerPub}};
+                        false -> {error, invalid_syntax}
+                    end;
+                {false, [First | _]} ->
+                    {error, {invalid_ke_payload, First}};
+                {false, []} ->
+                    {error, no_proposal_chosen}
+            end;
+        {error, _} ->
+            {error, invalid_syntax}
+    end.
+
+child_key_exchange(none, Suite) ->
+    {[], <<>>, Suite};
+child_key_exchange({Group, PeerPub}, Suite) ->
+    {Pub, Priv} = epdg_ikev2_crypto:dh_generate(Group),
+    Shared = epdg_ikev2_crypto:dh_compute(Group, PeerPub, Priv),
+    {[{ke, epdg_ikev2_codec:encode_ke_payload(Group, Pub)}], Shared,
+     Suite#{dh => #{type => dh, type_raw => 4, id => Group, attrs => #{}}}}.
+
+new_esp_spi() ->
+    case crypto:strong_rand_bytes(4) of
+        <<N:32>> when N < 256 -> new_esp_spi();   %% 0-255 are reserved
+        Spi -> Spi
+    end.
+
+%% The reqid of this session's XFRM policies: the inbound SPI of its
+%% first Child SA. It stays claimed in the registry for the whole
+%% session, since the XFRM reconciler takes a policy for live as long as
+%% its reqid is claimed.
+child_reqid(#{reqid := Reqid}) -> Reqid;
+child_reqid(#{spi_in := SpiIn}) -> SpiIn.
+
+%% The UE deleted ESP SAs (RFC 7296 §1.4.1): after a rekey, the old pair.
+%% `Spis' are the UE's inbound SPIs, this side's outbound ones; the
+%% response names this side's inbound SPIs of the same pairs.
+handle_child_delete(MsgId, Spis, Echo,
+                    #data{child_sa = #{spi_out := Current},
+                          old_child_sas = Olds, imsi = IMSI} = Data0) ->
+    case lists:member(Current, Spis) of
+        true ->
+            %% One PDN connection has one Child SA: without it the tunnel
+            %% carries nothing, so the session ends as with an IKE DELETE.
+            send_informational_response(MsgId, Echo, Data0),
+            logger:info("INFORMATIONAL DELETE of the only Child SA from UE "
+                        "IMSI=~p - tearing down tunnel", [IMSI]),
+            {stop, {shutdown, ue_delete}, Data0};
+        false ->
+            Gone = [O || #{spi_out := S} = O <- Olds, lists:member(S, Spis)],
+            Data1 = lists:foldl(fun release_old_child/2, Data0, Gone),
+            SpisIn = [S || #{spi_in := S} <- Gone],
+            Chain = case SpisIn of
+                        [] -> Echo;
+                        _  -> [{delete,
+                                epdg_ikev2_codec:encode_delete_esp_payload(
+                                  SpisIn)} | Echo]
+                    end,
+            send_informational_response(MsgId, Chain, Data1),
+            {keep_state, Data2, Actions} = ue_alive(Data1),
+            {keep_state, Data2,
+             [{{timeout, {old_child, S}}, infinity, drop} || S <- SpisIn]
+             ++ Actions}
+    end;
+handle_child_delete(MsgId, _Spis, Echo, Data) ->
+    send_informational_response(MsgId, Echo, Data),
+    ue_alive(Data).
+
+%% Remove a replaced Child SA pair from the kernel.
+release_old_child(#{spi_in := SpiIn, spi_out := SpiOut} = Old,
+                  #data{peer_ip = PeerIP, child_sa = Current,
+                        old_child_sas = Olds} = Data) ->
+    delete_child_sas(PeerIP, Old),
+    %% Release-last, as in terminate/3; the reqid stays claimed.
+    case is_map(Current) andalso child_reqid(Current) =:= SpiIn of
+        true  -> catch epdg_ue_registry:unregister_esp_spis(SpiOut, SpiOut);
+        false -> catch epdg_ue_registry:unregister_esp_spis(SpiIn, SpiOut)
+    end,
+    Data#data{old_child_sas = Olds -- [Old]}.
+
+%% What the Delete payloads of a request delete: the IKE SA, ESP SAs
+%% (the sender's inbound SPIs), or nothing.
+-spec delete_targets([map()]) -> ike | {esp, [non_neg_integer()]} | none.
+delete_targets(Payloads) ->
+    Deletes = [epdg_ikev2_codec:decode_delete_payload(D)
+               || #{type := delete, data := D} <- Payloads],
+    case Deletes of
+        [] -> none;
+        _ ->
+            %% A Delete payload that cannot be read ends the session, as
+            %% every Delete payload did before Child SAs could be rekeyed.
+            case lists:all(fun({esp, _}) -> true; (_) -> false end, Deletes) of
+                true  -> {esp, lists:append([S || {esp, S} <- Deletes])};
+                false -> ike
+            end
+    end.
+
+%%====================================================================
 %% INFORMATIONAL handler
 %%====================================================================
 
@@ -3303,8 +3901,10 @@ handle_informational(#{message_id := MsgId} = Header, RawData,
     %% RFC 4555 §4.2.5: if the UE put a COOKIE2 in its request (to verify
     %% *our* return routability) we MUST echo it verbatim in the response.
     Echo = cookie2_echo_payloads(Payloads),
-    case has_delete(Payloads) of
-        true ->
+    case delete_targets(Payloads) of
+        {esp, Spis} ->
+            handle_child_delete(MsgId, Spis, Echo, Data0);
+        ike ->
             %% RFC 7296 §1.4.1: a UE-initiated DELETE is the normal graceful
             %% VoWiFi detach. ACK it, then tear the FSM down so terminate/3
             %% releases the S2b GTP session (TS 29.274 Delete-Session) and
@@ -3313,7 +3913,7 @@ handle_informational(#{message_id := MsgId} = Header, RawData,
             logger:info("INFORMATIONAL DELETE received from UE IMSI=~p "
                         "- tearing down tunnel", [IMSI]),
             {stop, {shutdown, ue_delete}, Data0};
-        false ->
+        none ->
             case is_mobike_update(Payloads, Data0) of
                 true ->
                     %% Use the UDP source IP *and* port the listener observed
@@ -3450,12 +4050,6 @@ decrypt_informational_payloads(KeyParams, Keys, RawData, Data) ->
             mirror_in(Header, Decoded, Data),
             Payloads;
         _ -> []
-    end.
-
-has_delete(Payloads) ->
-    case epdg_ikev2_codec:find_payload(delete, Payloads) of
-        {ok, _} -> true;
-        _       -> false
     end.
 
 %% Only honour UPDATE_SA_ADDRESSES if we actually negotiated MOBIKE with
@@ -3723,7 +4317,8 @@ do_mobike_dataplane_move(OldIP, NewIP, NewPort,
             delete_child_sas(OldIP, CS),
             delete_ue_policies(InnerIp, InnerIp6),
             install_child_sas(NewIP, NewPort, PeerSPI, RespSPI, Suite,
-                              Ei, Ai, Er, Ar, InnerIp, InnerIp6),
+                              Ei, Ai, Er, Ar, InnerIp, InnerIp6,
+                              child_reqid(CS)),
             epdg_metrics:inc(mobike_update_total),
             epdg_li_feed:tunnel(moved, session_info(established, Data)),
             %% The UE's outer address/port changed — re-persist so a
@@ -3965,7 +4560,7 @@ session_snapshot(#data{peer_ip = PeerIP, peer_port = PeerPort,
                        keys_params = KeyParams, ike_keys = Keys,
                        message_id = MsgId, mobike = Mobike,
                        redirect_supported = RedirSup,
-                       ppk_id = PpkId,
+                       ppk_id = PpkId, tunnel_id = TunnelId,
                        eap_next_id = EapNextId,
                        child_sa = ChildSA, pgw_session = PGW,
                        ue_inner_ip = InnerIp, ue_inner_ip6 = InnerIp6,
@@ -3982,6 +4577,7 @@ session_snapshot(#data{peer_ip = PeerIP, peer_port = PeerPort,
       redirect_supported => RedirSup,
       %% ike_keys already contain the PPK; the id is kept for the record.
       ppk_id => PpkId,
+      tunnel_id => TunnelId,
       eap_next_id => EapNextId,
       child_sa => ChildSA, pgw_session => PGW,
       ue_inner_ip => InnerIp, ue_inner_ip6 => InnerIp6,
@@ -4009,6 +4605,7 @@ data_from_snapshot(S) when is_map(S) ->
           mobike            = maps:get(mobike, S, false) =:= true,
           redirect_supported = maps:get(redirect_supported, S, false) =:= true,
           ppk_id            = maps:get(ppk_id, S, undefined),
+          tunnel_id         = maps:get(tunnel_id, S, undefined),
           eap_next_id       = maps:get(eap_next_id, S, 1),
           child_sa          = maps:get(child_sa, S, undefined),
           pgw_session       = maps:get(pgw_session, S, undefined),
@@ -4111,7 +4708,10 @@ restore_child_sas(#data{peer_ip = PeerIP, peer_port = PeerPort,
                 true ->
                     catch epdg_ue_registry:register_esp_spis(
                             SpiIn, SpiOut, self()),
-                    install_ue_policies(PeerIP, LocalOuter, SpiIn,
+                    Reqid = child_reqid(ChildSA),
+                    catch epdg_ue_registry:register_esp_spis(
+                            Reqid, Reqid, self()),
+                    install_ue_policies(PeerIP, LocalOuter, Reqid,
                                         InnerIp, InnerIp6),
                     logger:notice("Restore: adopted surviving kernel SAs "
                                   "IMSI=~p spi_in=0x~8.16.0B",
@@ -4119,7 +4719,8 @@ restore_child_sas(#data{peer_ip = PeerIP, peer_port = PeerPort,
                 false ->
                     install_child_sas(PeerIP, PeerPort, PeerSPI, RespSPI,
                                       Suite, Ei, Ai, Er, Ar,
-                                      InnerIp, InnerIp6),
+                                      InnerIp, InnerIp6,
+                                      child_reqid(ChildSA)),
                     logger:notice("Restore: re-installed kernel SAs "
                                   "IMSI=~p spi_in=0x~8.16.0B",
                                   [IMSI, SpiIn])
