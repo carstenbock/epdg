@@ -339,3 +339,57 @@ dh_pub_len_test() ->
     %% ECP groups keep OTP's prefixed point encoding; length not pinned.
     ?assertEqual(any, epdg_ikev2_crypto:dh_pub_len(19)),
     ?assertEqual(any, epdg_ikev2_crypto:dh_pub_len(20)).
+
+%%====================================================================
+%% RFC 8784 PPK stage
+%%
+%% The RFC has no test vectors. The expected values below were computed
+%% outside this code base (Python hmac, prf+ per RFC 7296 §2.13) with
+%% PPK = 0x40..0x5f, SK_d' = 0x01.., SK_pi' = 0x02.., SK_pr' = 0x03..
+%% A peer derives the same three keys or the tunnel does not come up:
+%% SK_pi/SK_pr feed the AUTH payloads and SK_d the ESP keys.
+%%====================================================================
+
+ppk_keys(Len) ->
+    #{skeyseed => <<"seed">>,
+      sk_d  => binary:copy(<<1>>, Len),
+      sk_pi => binary:copy(<<2>>, Len),
+      sk_pr => binary:copy(<<3>>, Len),
+      sk_ai => <<"ai">>, sk_ar => <<"ar">>,
+      sk_ei => <<"ei">>, sk_er => <<"er">>}.
+
+ppk() -> list_to_binary(lists:seq(16#40, 16#5f)).
+
+apply_ppk_known_answer_test_() ->
+    [?_assertMatch(#{sk_d := D, sk_pi := Pi, sk_pr := Pr},
+                   epdg_ikev2_crypto:apply_ppk(PRF, ppk(), ppk_keys(Len)))
+     || {PRF, Len, D, Pi, Pr} <-
+        [{sha256, 32,
+          binary:decode_hex(<<"4539995E124C61583B8962F404AE6E56430E90FB78CE720E016B2AF73BE13AFD">>),
+          binary:decode_hex(<<"713494150EE9F17B324EE01E50C448D255660C516C9886CCA58CA5B26448DE1B">>),
+          binary:decode_hex(<<"CE5D24482D6C5E06C64DC66C722E4E222B10194071FD57128D2E008E301F1D3D">>)},
+         {sha384, 48,
+          binary:decode_hex(<<"BB1D5E054FDCEDC85B51D1BD9158F35AA374DDE4ECF9782DDD1C6C8D9F0D320732E30828B1D92254E09E0B8DCCBA215B">>),
+          binary:decode_hex(<<"8752A76846FFD92B2064156F1080E0E33D8BC4454EEC4099D6EBE7093193A83F2626D7BB7FE0562D6023F524803A3754">>),
+          binary:decode_hex(<<"06BFEB809789D181BC09F402CCE8ACC814BD8E106BC00884A3013F1F0847D7416BEF59E4AB25FBE46FB9413FDFE38D46">>)},
+         {sha512, 64,
+          binary:decode_hex(<<"D4BAED9616387FF1E54AA162AAC722F0E0FDCD99FBB3AA7BF6C6F75987FCB922FB4D99756BE240D62D32CE3A3AF610C0B2C63FE6585C2C51AE83A008A2D416D0">>),
+          binary:decode_hex(<<"C1FE2D3CDAA26AE6642CD83C0C82F5D37A9AFE2E77D06CFA68CA214EDA13C33310C1BA4F5FBDA9212A6712867C40BE47BBC1D7A5C6173F9B98CB02A0BB449C90">>),
+          binary:decode_hex(<<"D8169704CEEC86E43955D4996E8C0736120B9F0158A008C7228209AC50DCE0BCB2C7801E0A4BB053ADB159BC46CC113A4447DE779BEFB3658CECE1D62944A4BA">>)}]].
+
+%% RFC 8784 §3: the encryption and integrity keys of the initial IKE SA
+%% are not changed, or the peers could no longer read each other's
+%% IKE_AUTH messages.
+apply_ppk_leaves_sk_e_and_sk_a_test() ->
+    Before = ppk_keys(32),
+    After = epdg_ikev2_crypto:apply_ppk(sha256, ppk(), Before),
+    ?assertEqual(maps:with([sk_ai, sk_ar, sk_ei, sk_er, skeyseed], Before),
+                 maps:with([sk_ai, sk_ar, sk_ei, sk_er, skeyseed], After)).
+
+%% PRF_AES128_XCBC has a 16-byte key and output; a 32-byte PPK must be
+%% accepted (RFC 4434 key reduction) and the key length must stay 16.
+apply_ppk_aes_xcbc_keeps_length_test() ->
+    #{sk_d := D, sk_pi := Pi, sk_pr := Pr} =
+        epdg_ikev2_crypto:apply_ppk(aes128_xcbc, ppk(), ppk_keys(16)),
+    ?assertEqual([16, 16, 16], [byte_size(K) || K <- [D, Pi, Pr]]),
+    ?assertNotEqual(binary:copy(<<1>>, 16), D).

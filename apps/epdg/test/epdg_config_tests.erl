@@ -276,3 +276,51 @@ response_idr_parse_test() ->
     ?assertEqual(fqdn, epdg_config:parse_response_idr("fqdn")),
     ?assertEqual(apn, epdg_config:parse_response_idr(" APN ")),
     ?assertError({invalid_config, _, _}, epdg_config:parse_response_idr("both")).
+
+%%====================================================================
+%% RFC 8784 PPK settings (ADR-0070)
+%%
+%% A wrong value must stop the boot: an ePDG that silently runs without
+%% PPKs gives tunnels the operator believes to be quantum-safe.
+%%====================================================================
+
+ppk_mode_and_source_parse_test() ->
+    ?assertEqual(disabled, epdg_config:parse_ppk_mode("disabled")),
+    ?assertEqual(optional, epdg_config:parse_ppk_mode(" Optional ")),
+    ?assertEqual(required, epdg_config:parse_ppk_mode("required")),
+    ?assertError({invalid_config, _, _}, epdg_config:parse_ppk_mode("on")),
+    ?assertEqual(static, epdg_config:parse_ppk_source("static")),
+    ?assertEqual(qkd014, epdg_config:parse_ppk_source("QKD014")),
+    ?assertError({invalid_config, _, _}, epdg_config:parse_ppk_source("hss")).
+
+ppk_settings(Overrides) ->
+    maps:merge(#{ike_ppk_dir => "", qkd_kme_url => "https://kme.example:8443",
+                 qkd_allowed_sae_ids => [<<"sae-1">>],
+                 qkd_tls_cert_file => "/c", qkd_tls_key_file => "/k",
+                 qkd_tls_ca_file => "/ca", qkd_timeout_ms => 2000},
+               Overrides).
+
+ppk_settings_are_checked_per_source_test() ->
+    %% Disabled: nothing is needed.
+    ?assertEqual(ok, epdg_config:check_ppk_settings(disabled, qkd014, ppk_settings(
+        #{qkd_kme_url => "", qkd_allowed_sae_ids => []}))),
+    ?assertError({invalid_config, _},
+                 epdg_config:check_ppk_settings(optional, static, ppk_settings(#{}))),
+    ?assertEqual(ok, epdg_config:check_ppk_settings(
+                       required, static, ppk_settings(#{ike_ppk_dir => "/etc/epdg/ppk"}))),
+    ?assertEqual(ok, epdg_config:check_ppk_settings(optional, qkd014, ppk_settings(#{}))),
+    %% ETSI GS QKD 014 clause 5.1: HTTPS with mutual authentication.
+    ?assertError({invalid_config, _, _},
+                 epdg_config:check_ppk_settings(optional, qkd014, ppk_settings(
+                     #{qkd_kme_url => "http://kme.example"}))),
+    ?assertError({invalid_config, _},
+                 epdg_config:check_ppk_settings(optional, qkd014, ppk_settings(
+                     #{qkd_allowed_sae_ids => []}))),
+    ?assertError({invalid_config, _, ["EPDG_QKD_TLS_KEY_FILE"]},
+                 epdg_config:check_ppk_settings(optional, qkd014, ppk_settings(
+                     #{qkd_tls_key_file => ""}))).
+
+sae_id_list_parse_test() ->
+    ?assertEqual([<<"sae-1">>, <<"sae-2">>],
+                 epdg_config:parse_sae_id_list(" sae-1, sae-2 ,")),
+    ?assertEqual([], epdg_config:parse_sae_id_list("")).

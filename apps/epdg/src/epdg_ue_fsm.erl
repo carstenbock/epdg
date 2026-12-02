@@ -36,7 +36,9 @@
          pgw_delete_params/1, s2b_delete_action/2,
          %% APN selection from the UE's IDr
          requested_apn/2, normalise_apn/2, apn_acceptable/1,
-         response_idr/2, csr_reject_notify/1, with_linked_ebi/2]).
+         response_idr/2, csr_reject_notify/1, with_linked_ebi/2,
+         %% RFC 8784 PPK
+         ppk_offer/2, ppk_decide/5, notify_data/2, ppk_weak_suite/1]).
 -endif.
 
 %% ?UE6_PREFIX_LEN: CFG_REPLY prefix length, XFRM inner selectors, handover
@@ -64,6 +66,11 @@
 -define(N_EAP_ONLY_AUTHENTICATION, 16417).
 %% RFC 7427 §4: hash algorithms the UE can verify signatures with.
 -define(N_SIGNATURE_HASH_ALGORITHMS, 16431).
+%% RFC 8784 §3: post-quantum preshared keys.
+-define(N_USE_PPK,      16435).
+-define(N_PPK_IDENTITY, 16436).
+-define(N_NO_PPK_AUTH,  16437).
+-define(N_AUTHENTICATION_FAILED, 24).
 %% TS 24.302 §8.1.2.2 Table 8.1.2.2-1 (private error notify types).
 -define(N_NO_APN_SUBSCRIPTION, 9002).
 -define(N_MAX_CONNECTION_REACHED, 8193).
@@ -126,6 +133,11 @@
     redirect_supported :: boolean(),
     %% RFC 7427 hash ids from the UE's IKE_SA_INIT request
     peer_sig_hashes = [] :: [non_neg_integer()],
+    %% RFC 8784: true once both sides sent N(USE_PPK) in IKE_SA_INIT.
+    use_ppk = false  :: boolean(),
+    %% PPK_ID (type octet and identifier) of the PPK mixed into ike_keys;
+    %% undefined: the keys are plain RFC 7296 keys.
+    ppk_id           :: binary() | undefined,
     %% EAP identifier counter (monotonic per RFC 3748)
     eap_next_id      :: non_neg_integer(),
     %% X.509 certificate for IKEv2 responder auth (TS 33.402 §7.2.1)
@@ -980,7 +992,18 @@ handle_ike_sa_init_request(#{initiator_spi := ISPI, next_payload := NextPL,
                                 "(ignored, responder-only)", [PeerIP, PeerPort]);
                 false -> ok
             end,
+            UsePpk = ppk_offer(find_notify(?N_USE_PPK, Payloads),
+                               epdg_config:get(ike_ppk_mode, disabled)),
+            %% RFC 8784 §6 asks to audit SAs that could have used a PPK
+            %% and did not.
+            case {UsePpk, epdg_config:get(ike_ppk_mode, disabled)} of
+                {false, optional} ->
+                    logger:info("IKE_SA_INIT from ~p:~p without USE_PPK: "
+                                "this SA will not use a PPK", [PeerIP, PeerPort]);
+                _ -> ok
+            end,
             Data1 = Data#data{redirect_supported = RedirectSupported,
+                              use_ppk = UsePpk,
                               peer_sig_hashes = signature_hash_algorithms(Payloads)},
             case process_sa_init_payloads(Payloads) of
                 {ok, Parsed} ->
@@ -1200,8 +1223,14 @@ send_sa_init_response(ISPI, MsgId,
             CertReq = epdg_ikev2_codec:encode_certreq_payload(<<>>),
             Payloads1 ++ [{certreq, CertReq}]
     end,
+    %% RFC 8784 §3: answer the UE's N(USE_PPK) when this ePDG uses PPKs.
+    PpkChain = case Data#data.use_ppk of
+        true  -> [{notify, epdg_ikev2_codec:encode_notify_payload(
+                              0, ?N_USE_PPK, <<>>, <<>>)}];
+        false -> []
+    end,
     Payloads = Payloads2 ++ [{notify, NatSourceNotify},
-                             {notify, NatDestNotify}],
+                             {notify, NatDestNotify}] ++ PpkChain,
 
     {FirstPL, PayloadBin} = epdg_ikev2_codec:encode_payloads(Payloads),
 
@@ -1400,7 +1429,22 @@ handle_ike_auth_request(Header, RawData,
                                       default -> default_apn();
                                       ReqApn  -> ReqApn
                                   end,
+                            %% RFC 8784 §3 table 1: PPK mandatory and no
+                            %% USE_PPK exchanged ends here, before EAP
+                            %% starts, so it costs no SWm session.
+                            PpkRefused = not Data#data.use_ppk andalso
+                                epdg_config:get(ike_ppk_mode, disabled) =:= required,
                             case apn_acceptable(Apn) of
+                                true when PpkRefused ->
+                                    logger:warning("IKE_AUTH refused: a PPK is required "
+                                                   "(RFC 8784) and the UE sent no "
+                                                   "USE_PPK IMSI=~p", [IMSI]),
+                                    epdg_metrics:inc(ike_ppk_failure_total),
+                                    send_ike_notify_and_stop(
+                                      MsgId, InFlags, ISPI, RSPI,
+                                      ?N_AUTHENTICATION_FAILED,
+                                      Data#data{keys_params = KeyParams, ike_keys = Keys,
+                                                imsi = IMSI, apn = Apn});
                                 false ->
                                     logger:warning("IKE_AUTH APN ~p not allowed on this ePDG "
                                                    "IMSI=~p", [Apn, IMSI]),
@@ -1899,22 +1943,134 @@ handle_post_eap_auth(MsgId, InFlags, AuthRaw, InnerPayloads,
         _ -> {0, <<>>}
     end,
 
-    case epdg_ikev2_crypto:verify_initiator_psk_auth(
+    %% RFC 8784 §3: with EAP the UE names its PPK in this last request.
+    %% The PPK changes SK_pi (the AUTH just received), SK_pr (our AUTH)
+    %% and SK_d (the Child SA keys); everything after this point reads
+    %% the keys from #data.
+    Decision =
+        case Data0#data.ppk_id of
+            undefined ->
+                ppk_decide(epdg_config:get(ike_ppk_mode, disabled),
+                           Data0#data.use_ppk,
+                           notify_data(?N_PPK_IDENTITY, InnerPayloads),
+                           notify_data(?N_NO_PPK_AUTH, InnerPayloads),
+                           fun epdg_ppk_store:lookup/1);
+            _AlreadyMixed ->
+                %% This request was processed before (the PPK is in the
+                %% keys). A QKD key is delivered once, so never ask again.
+                standard
+        end,
+    {AuthToCheck, Data1} =
+        case Decision of
+            {ppk, PpkId, PPK} ->
+                ppk_weak_suite(KeyParams) andalso
+                    logger:warning("PPK used with an IKE suite below 256 bits "
+                                   "(RFC 8784 section 6) IMSI=~p", [IMSI]),
+                {PeerAuth,
+                 Data0#data{ike_keys = epdg_ikev2_crypto:apply_ppk(PRF, PPK, Keys),
+                            ppk_id = PpkId}};
+            standard ->
+                {PeerAuth, Data0};
+            {fallback, NoPpkAuth} ->
+                %% N(NO_PPK_AUTH) carries the AUTH data computed with SK_pi'.
+                {NoPpkAuth, Data0};
+            {reject, _} ->
+                {<<>>, Data0}
+        end,
+
+    case reject_reason(Decision) =:= not_rejected andalso
+         epdg_ikev2_crypto:verify_initiator_psk_auth(
            PRF, MSK, IkeSaInitReqBytes, NonceR,
-           maps:get(sk_pi, Keys), IDiBody, PeerAuth) of
+           maps:get(sk_pi, Data1#data.ike_keys), IDiBody, AuthToCheck) of
         false ->
             logger:warning("IKE_AUTH AUTH verify failed IMSI=~p "
-                           "auth_len=~B", [IMSI, byte_size(PeerAuth)]),
+                           "auth_len=~B ppk=~p",
+                           [IMSI, byte_size(PeerAuth), ppk_log(Decision)]),
+            Data0#data.use_ppk andalso epdg_metrics:inc(ike_ppk_failure_total),
+            %% Answer with the keys the request was decrypted with.
             send_ike_notify_and_stop(MsgId, InFlags, ISPI, RSPI,
-                                     24, Data0);  %% AUTHENTICATION_FAILED
+                                     ?N_AUTHENTICATION_FAILED, Data0);
         true ->
-            logger:info("IKE_AUTH AUTH verified (MSK-based, RFC 5998)"),
+            logger:info("IKE_AUTH AUTH verified (MSK-based, RFC 5998) ppk=~p",
+                        [ppk_log(Decision)]),
+            case Decision of
+                {ppk, _, _}   -> epdg_metrics:inc(ike_ppk_used_total);
+                {fallback, _} -> epdg_metrics:inc(ike_ppk_fallback_total);
+                standard      -> ok
+            end,
             Apn = case Apn0 of undefined -> default_apn(); A -> A end,
             proceed_with_s2b(MsgId, InFlags, ISPI, RSPI,
                               InnerPayloads, UeNai, IMSI, IDrBody,
                               NonceI, NonceR,
                               IkeSaInitRespBytes, Apn,
-                              PeerIP, PeerPort, Data0#data{apn = Apn})
+                              PeerIP, PeerPort, Data1#data{apn = Apn})
+    end.
+
+%% RFC 8784 §3, IKE_SA_INIT: USE_PPK is exchanged when the UE sent it
+%% and this ePDG is configured for PPKs.
+-spec ppk_offer(boolean(), disabled | optional | required) -> boolean().
+ppk_offer(true, Mode) when Mode =/= disabled -> true;
+ppk_offer(_UeSentUsePpk, _Mode)              -> false.
+
+%% RFC 8784 §3 table 1, the responder's choice in the IKE_AUTH request
+%% that carries the UE's AUTH. Lookup is epdg_ppk_store:lookup/1.
+%%   {ppk, Id, PPK}  mix the PPK in; no fallback even if NO_PPK_AUTH came
+%%   standard        plain RFC 7296
+%%   {fallback, A}   the PPK is unknown here, PPKs are optional and the
+%%                   UE sent NO_PPK_AUTH: check A instead of AUTH
+%%   {reject, Why}   AUTHENTICATION_FAILED
+%% One row is ours (ADR-0070): a PPK that exists but cannot be fetched
+%% (KME fault, bad key) rejects even with NO_PPK_AUTH, so that an outage
+%% cannot quietly produce tunnels without a PPK.
+-spec ppk_decide(disabled | optional | required, boolean(),
+                 binary() | undefined, binary() | undefined,
+                 fun((binary()) -> {ok, binary()} | not_found | {error, term()})) ->
+          {ppk, binary(), binary()} | standard | {fallback, binary()} |
+          {reject, term()}.
+ppk_decide(required, false, _PpkId, _NoPpkAuth, _Lookup) ->
+    {reject, use_ppk_not_exchanged};
+ppk_decide(_Mode, false, _PpkId, _NoPpkAuth, _Lookup) ->
+    standard;
+ppk_decide(_Mode, true, undefined, _NoPpkAuth, _Lookup) ->
+    {reject, ppk_identity_missing};
+ppk_decide(Mode, true, PpkId, NoPpkAuth, Lookup) ->
+    case Lookup(PpkId) of
+        {ok, PPK} ->
+            {ppk, PpkId, PPK};
+        not_found when Mode =:= optional, is_binary(NoPpkAuth) ->
+            {fallback, NoPpkAuth};
+        not_found ->
+            {reject, unknown_ppk_id};
+        {error, Reason} ->
+            {reject, {ppk_unavailable, Reason}}
+    end.
+
+reject_reason({reject, Reason}) -> Reason;
+reject_reason(_)                -> not_rejected.
+
+ppk_log({ppk, <<_Type, Id/binary>>, _PPK}) -> {used, Id};
+ppk_log({ppk, _, _})                       -> used;
+ppk_log({fallback, _})                     -> fallback_no_ppk_auth;
+ppk_log(standard)                          -> none;
+ppk_log({reject, Reason})                  -> {rejected, Reason}.
+
+%% RFC 8784 §6: a PPK does not help an SA whose own algorithms have
+%% less than 256 bits of key.
+-spec ppk_weak_suite(map()) -> boolean().
+ppk_weak_suite(#{prf := PRF} = KeyParams) ->
+    lists:member(PRF, [sha, aes128_xcbc]) orelse
+        maps:get(enc_key_len, KeyParams, 0) < 32.
+
+%% Notification data of the first notify of this type, or undefined.
+%% The notify body is <<ProtocolId:8, SPISize:8, Type:16, SPI, Data>>.
+-spec notify_data(non_neg_integer(), [map()]) -> binary() | undefined.
+notify_data(NotifyType, Payloads) ->
+    case [D || #{type := notify,
+                 data := <<_Proto:8, SPISize:8, T:16, _:SPISize/binary,
+                           D/binary>>} <- Payloads,
+               T =:= NotifyType] of
+        [Data | _] -> Data;
+        []         -> undefined
     end.
 
 %% IKE_AUTH error notify for a rejected S2b Create Session (TS 24.302
@@ -1948,7 +2104,7 @@ session_info(State, #data{peer_ip = PeerIP, peer_port = PeerPort,
                           imsi = IMSI, imei = Imei, apn = Apn, ue_nai = UeNai,
                           responder_spi = RSPI, initiator_spi = ISPI,
                           ue_inner_ip = InnerIP, ue_inner_ip6 = InnerIP6,
-                          mobike = Mobike,
+                          mobike = Mobike, ppk_id = PpkId,
                           swm_session_id = SwmSessionId}) ->
     #{state          => State,
       imsi           => null_or_bin(IMSI),
@@ -1960,6 +2116,8 @@ session_info(State, #data{peer_ip = PeerIP, peer_port = PeerPort,
       ue_inner_ip    => fmt_addr(InnerIP),
       ue_inner_ipv6  => fmt_addr(InnerIP6),
       mobike         => Mobike =:= true,
+      %% RFC 8784: the SA's keys contain a post-quantum preshared key.
+      ppk            => PpkId =/= undefined,
       responder_spi  => fmt_spi(RSPI),
       initiator_spi  => fmt_spi(ISPI),
       swm_session_id => null_or_bin(SwmSessionId)}.
@@ -2376,6 +2534,14 @@ finalize_ike_auth_setup(MsgId, InFlags, ISPI, RSPI, InnerPayloads,
         false -> []
     end,
 
+    %% RFC 8784 §3: an empty N(PPK_IDENTITY) tells the UE that this SA
+    %% uses the PPK it named.
+    PpkChain = case Data0#data.ppk_id of
+        undefined -> [];
+        _ -> [{notify, epdg_ikev2_codec:encode_notify_payload(
+                          0, ?N_PPK_IDENTITY, <<>>, <<>>)}]
+    end,
+
     %% IDrBody is already the RFC 7296 §3.5 ID payload body (IDType |
     %% reserved | IDdata) we encoded in the first IKE_AUTH response;
     %% encode_payloads_chain/1 re-wraps it with the generic 4-byte
@@ -2387,7 +2553,7 @@ finalize_ike_auth_setup(MsgId, InFlags, ISPI, RSPI, InnerPayloads,
         {sa,   SaBin},
         {tsi,  TsiBin},
         {tsr,  TsrBin}
-    ] ++ MobikeChain,
+    ] ++ MobikeChain ++ PpkChain,
 
     RespFlags = (InFlags band (bnot 16#08)) bor 16#20,
     Hdr = #{initiator_spi     => ISPI,
@@ -3799,6 +3965,7 @@ session_snapshot(#data{peer_ip = PeerIP, peer_port = PeerPort,
                        keys_params = KeyParams, ike_keys = Keys,
                        message_id = MsgId, mobike = Mobike,
                        redirect_supported = RedirSup,
+                       ppk_id = PpkId,
                        eap_next_id = EapNextId,
                        child_sa = ChildSA, pgw_session = PGW,
                        ue_inner_ip = InnerIp, ue_inner_ip6 = InnerIp6,
@@ -3813,6 +3980,8 @@ session_snapshot(#data{peer_ip = PeerIP, peer_port = PeerPort,
       keys_params => KeyParams, ike_keys => Keys,
       message_id => MsgId, mobike => Mobike,
       redirect_supported => RedirSup,
+      %% ike_keys already contain the PPK; the id is kept for the record.
+      ppk_id => PpkId,
       eap_next_id => EapNextId,
       child_sa => ChildSA, pgw_session => PGW,
       ue_inner_ip => InnerIp, ue_inner_ip6 => InnerIp6,
@@ -3839,6 +4008,7 @@ data_from_snapshot(S) when is_map(S) ->
           message_id        = maps:get(message_id, S, 0),
           mobike            = maps:get(mobike, S, false) =:= true,
           redirect_supported = maps:get(redirect_supported, S, false) =:= true,
+          ppk_id            = maps:get(ppk_id, S, undefined),
           eap_next_id       = maps:get(eap_next_id, S, 1),
           child_sa          = maps:get(child_sa, S, undefined),
           pgw_session       = maps:get(pgw_session, S, undefined),

@@ -5,6 +5,8 @@
 -module(epdg_config).
 
 -export([udp_socket_opts/0]).
+-export([parse_ppk_mode/1, parse_ppk_source/1, parse_sae_id_list/1,
+         check_ppk_settings/3]).
 -export([init/0, get/1, get/2, parse_gtpc_mode/1, parse_ue_ip_pools/1,
          parse_instance_id/2, parse_legacy_dh_groups/1, parse_bool/2,
          parse_trace_local_addrs/1, default_ike_id_fqdn/0,
@@ -54,6 +56,9 @@ init() ->
     %% default. Parsed once at boot into app env so the per-packet
     %% proposal check is a cheap ETS read.
     set_ike_legacy_dh_groups(),
+
+    %% Post-quantum preshared keys (RFC 8784, ADR-0070). Off by default.
+    set_ike_ppk(),
 
     %% Plaintext IKEv2 trace mirror (epdg_ikev2_trace). Off by default.
     %% When on, every IKE control message this ePDG sends or receives is
@@ -513,6 +518,91 @@ ordinal_suffix(Name) ->
             end;
         _ ->
             error
+    end.
+
+%% RFC 8784 PPK settings. EPDG_IKE_PPK_MODE: "disabled" (default),
+%% "optional" (use a PPK with every UE that offers one) or "required"
+%% (reject UEs without one). EPDG_IKE_PPK_SOURCE: "static" (one file per
+%% PPK_ID in EPDG_IKE_PPK_DIR) or "qkd014" (ETSI GS QKD 014 key delivery
+%% from the KME at EPDG_QKD_KME_URL). A wrong or incomplete setting fails
+%% the boot: a typo must not silently leave the tunnels without a PPK.
+set_ike_ppk() ->
+    Mode = parse_ppk_mode(env_or("EPDG_IKE_PPK_MODE", "disabled")),
+    Source = parse_ppk_source(env_or("EPDG_IKE_PPK_SOURCE", "static")),
+    Settings = #{ike_ppk_dir => env_or("EPDG_IKE_PPK_DIR", ""),
+                 qkd_kme_url => string:trim(env_or("EPDG_QKD_KME_URL", ""),
+                                            trailing, "/"),
+                 qkd_allowed_sae_ids =>
+                     parse_sae_id_list(env_or("EPDG_QKD_ALLOWED_SAE_IDS", "")),
+                 qkd_tls_cert_file => env_or("EPDG_QKD_TLS_CERT_FILE", ""),
+                 qkd_tls_key_file => env_or("EPDG_QKD_TLS_KEY_FILE", ""),
+                 qkd_tls_ca_file => env_or("EPDG_QKD_TLS_CA_FILE", ""),
+                 qkd_timeout_ms =>
+                     list_to_integer(env_or("EPDG_QKD_TIMEOUT_MS", "2000"))},
+    ok = check_ppk_settings(Mode, Source, Settings),
+    application:set_env(?APP, ike_ppk_mode, Mode),
+    application:set_env(?APP, ike_ppk_source, Source),
+    maps:foreach(fun(K, V) -> application:set_env(?APP, K, V) end, Settings),
+    case Mode of
+        disabled -> ok;
+        _ -> logger:notice("IKE PPK (RFC 8784): mode=~p source=~p",
+                           [Mode, Source])
+    end.
+
+-spec parse_ppk_mode(string()) -> disabled | optional | required.
+parse_ppk_mode(S) ->
+    case string:lowercase(string:trim(S)) of
+        "disabled" -> disabled;
+        "optional" -> optional;
+        "required" -> required;
+        Other -> error({invalid_config,
+                        "EPDG_IKE_PPK_MODE must be \"disabled\", "
+                        "\"optional\" or \"required\"", Other})
+    end.
+
+-spec parse_ppk_source(string()) -> static | qkd014.
+parse_ppk_source(S) ->
+    case string:lowercase(string:trim(S)) of
+        "static" -> static;
+        "qkd014" -> qkd014;
+        Other -> error({invalid_config,
+                        "EPDG_IKE_PPK_SOURCE must be \"static\" or "
+                        "\"qkd014\"", Other})
+    end.
+
+-spec parse_sae_id_list(string()) -> [binary()].
+parse_sae_id_list(Csv) ->
+    [list_to_binary(E) || E0 <- string:split(Csv, ",", all),
+                          E <- [string:trim(E0)], E =/= ""].
+
+%% What each PPK source needs before the ePDG may offer USE_PPK.
+-spec check_ppk_settings(disabled | optional | required, static | qkd014,
+                         map()) -> ok.
+check_ppk_settings(disabled, _Source, _Settings) ->
+    ok;
+check_ppk_settings(_Mode, static, #{ike_ppk_dir := ""}) ->
+    error({invalid_config, "EPDG_IKE_PPK_DIR is required when "
+                           "EPDG_IKE_PPK_SOURCE is \"static\""});
+check_ppk_settings(_Mode, static, _Settings) ->
+    ok;
+check_ppk_settings(_Mode, qkd014, Settings) ->
+    #{qkd_kme_url := Url, qkd_allowed_sae_ids := Allowed} = Settings,
+    Missing = [Env || {Key, Env} <- [{qkd_tls_cert_file, "EPDG_QKD_TLS_CERT_FILE"},
+                                     {qkd_tls_key_file, "EPDG_QKD_TLS_KEY_FILE"},
+                                     {qkd_tls_ca_file, "EPDG_QKD_TLS_CA_FILE"}],
+                      maps:get(Key, Settings) =:= ""],
+    case {string:prefix(Url, "https://"), Allowed, Missing} of
+        {nomatch, _, _} ->
+            %% ETSI GS QKD 014 clause 5.1: HTTPS only.
+            error({invalid_config, "EPDG_QKD_KME_URL must be an https:// URL",
+                   Url});
+        {_, [], _} ->
+            error({invalid_config, "EPDG_QKD_ALLOWED_SAE_IDS must name at "
+                                   "least one master SAE"});
+        {_, _, [_ | _]} ->
+            error({invalid_config, "mutual TLS to the KME needs", Missing});
+        _ ->
+            ok
     end.
 
 %% SPEC-DEVIATION: RFC 8247 §2.4 -- DH groups 2 (MODP-1024) and 5

@@ -30,6 +30,8 @@ BEAM is out of the per-packet path once Child SAs are installed.
 | ePDG / APN FQDN formats | 3GPP TS 23.003 §19.4, §14 |
 | IKEv2 | IETF RFC 7296 |
 | EAP-only authentication in IKEv2 | IETF RFC 5998 |
+| Post-quantum preshared keys in IKEv2 (optional) | IETF RFC 8784 |
+| PPK delivery from a QKD key management entity (optional) | ETSI GS QKD 014 V1.1.1 |
 | IKEv2 NAT traversal (UDP-encap ESP) | IETF RFC 3948 |
 | MOBIKE (Wi-Fi ↔ Wi-Fi handover) | IETF RFC 4555 |
 | IKEv2 Redirect (load steering on drain) | IETF RFC 5685 |
@@ -197,6 +199,13 @@ Empty/unset values fall back to the defaults below.
 | `EPDG_IKE_KEY_FILE` | _(empty)_ | PEM private key matching the certificate |
 | `EPDG_IKE_ID_FQDN` | `epdg.epc.mnc<MNC>.mcc<MCC>.pub.3gppnetwork.org` | IDr FQDN (should match the cert SAN:DNS) |
 | `EPDG_IKE_LEGACY_DH_GROUPS` | _(empty)_ | Comma-separated opt-in for legacy DH groups `2` (MODP-1024) and/or `5` (MODP-1536). **Off by default**: RFC 8247 §2.4 rates both as SHOULD NOT — MODP-1024 in particular is within reach of well-funded attackers (Logjam). Enable only for a known legacy device population that offers no stronger group; a built-in group (14/15/16/19/20/31) offered anywhere in the proposal still wins. Enabling logs a warning at boot |
+| `EPDG_IKE_PPK_MODE` | `disabled` | RFC 8784 post-quantum preshared keys: `disabled`, `optional` (use the PPK of a UE that offers one) or `required` (reject UEs without one). Any other value stops the boot |
+| `EPDG_IKE_PPK_SOURCE` | `static` | `static`: one file per PPK_ID in `EPDG_IKE_PPK_DIR`, PPK in base64, 32 bytes or more. `qkd014`: the PPK_ID is `<master SAE ID>:<key ID>` and the key comes from the KME (ETSI GS QKD 014 "Get key with key IDs") |
+| `EPDG_IKE_PPK_DIR` | _(empty)_ | Directory of the `static` source |
+| `EPDG_QKD_KME_URL` | _(empty)_ | Base URL of the KME, `https://` only |
+| `EPDG_QKD_ALLOWED_SAE_IDS` | _(empty)_ | Comma-separated master SAE IDs the ePDG may ask the KME for |
+| `EPDG_QKD_TLS_CERT_FILE` / `_KEY_FILE` / `_CA_FILE` | _(empty)_ | Client certificate and key (they carry the ePDG's SAE ID) and the CA of the KME certificate |
+| `EPDG_QKD_TIMEOUT_MS` | `2000` | Longest wait for the KME per attach; no answer fails the attach |
 | `EPDG_EAP_METHOD` | `aka-prime` | `aka` or `aka-prime` |
 | `EPDG_EAP_ONLY_AUTH` | `true` | Honour RFC 5998 `N(EAP_ONLY_AUTHENTICATION)` and omit CERT + signature AUTH from IKE_AUTH message 4. `false` restores strict RFC 7296 (always send CERT+AUTH) |
 | `EPDG_IPSEC_OFFLOAD` | `auto` | `auto` / `none` / `inline` / `crypto` |
@@ -466,6 +475,11 @@ Served by Cowboy on `EPDG_API_PORT` (default 8080).
   `epdg_diameter_swm_peers` (gauge)
 * `epdg_xfrm_sa_active` (gauge), `epdg_xfrm_sa_created_total` / `_deleted_total` / `_errors_total`
 * `epdg_dpd_probes_sent_total`, `epdg_dpd_timeout_total`
+* `epdg_ike_ppk_used_total`, `epdg_ike_ppk_fallback_total`,
+  `epdg_ike_ppk_failure_total` — RFC 8784: SAs with a PPK, SAs that fell back
+  to no PPK (`NO_PPK_AUTH`, mode `optional`), and attaches refused over the PPK.
+  `epdg_qkd_key_requests_total` / `epdg_qkd_key_errors_total` — requests to the
+  QKD key management entity and those that failed
 * `epdg_ike_invalid_spi_sent_total` — unprotected INVALID_IKE_SPI answers to
   requests for an IKE SA this ePDG does not know (RFC 7296 §2.21.4), typically
   the UEs of the tunnels lost in a restart; at most 100 per second
@@ -564,6 +578,9 @@ program added there has to be added to `PROGRAMS` in `scripts/make-rootfs.sh`.
   RAA `DIAMETER_SUCCESS` (2001) but not yet acted on: the session keeps
   running with the profile from the initial attach. AAA-initiated detach
   (SWm ASR) is honoured.
+* **Post-quantum preshared keys** (RFC 8784) protect the Child SA keys, not
+  the IKE SA: identities and the EAP exchange stay classically protected,
+  and there is no IKE SA rekey. Only `PPK_ID_FIXED`; one KME, no failover.
 * **No automated CT suite** yet; testing is currently manual / integration
   (IKEv2 against real UEs, GTP-C against Open5GS). Adding `rebar3 ct`
   coverage for the IKEv2 and Diameter codecs is a roadmap item.

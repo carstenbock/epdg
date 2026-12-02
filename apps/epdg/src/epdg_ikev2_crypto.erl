@@ -10,7 +10,7 @@
 -export([generate_nonce/0, generate_spi/0,
          dh_generate/1, dh_compute/3, dh_pub_len/1,
          prf/3, prf_plus/4,
-         derive_ike_keys/4,
+         derive_ike_keys/4, apply_ppk/3,
          derive_child_keys/5,
          encrypt_sk/4, decrypt_sk/4,
          encode_encrypted_message/5, decode_encrypted_message/4,
@@ -249,6 +249,17 @@ derive_ike_keys(SharedSecret, NonceI, NonceR, #{prf := PRF,
       sk_ai => SK_ai, sk_ar => SK_ar,
       sk_ei => SK_ei, sk_er => SK_er,
       sk_pi => SK_pi, sk_pr => SK_pr}.
+
+%% RFC 8784 §3: mix a post-quantum preshared key into the keys of the
+%% initial IKE SA. Only SK_d, SK_pi and SK_pr change:
+%%   SK_d = prf+(PPK, SK_d'), SK_pi = prf+(PPK, SK_pi'), SK_pr = prf+(PPK, SK_pr')
+%% Each result has the length of its input. SK_e* and SK_a* stay as they
+%% are, so the IKE SA itself is not protected by the PPK, only what is
+%% derived from SK_d (the Child SA keys) and the AUTH payloads.
+-spec apply_ppk(atom(), binary(), map()) -> map().
+apply_ppk(PRF, PPK, #{sk_d := SK_d, sk_pi := SK_pi, sk_pr := SK_pr} = Keys) ->
+    Mix = fun(K) -> prf_plus(PRF, PPK, K, byte_size(K)) end,
+    Keys#{sk_d := Mix(SK_d), sk_pi := Mix(SK_pi), sk_pr := Mix(SK_pr)}.
 
 %% RFC 7296 §2.14: when the negotiated PRF takes a fixed-length key
 %% (PRF_AES128_XCBC per RFC 4434 key-derivation semantics), half the
