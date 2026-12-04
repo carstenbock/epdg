@@ -21,6 +21,7 @@
 %% is a minimal #data constructor so tests can drive drain_action/1 without a
 %% live SA (the #data record is otherwise private to this module).
 -export([drain_action/1, find_notify/2, new_data_for_test/1,
+         fragment_add/7,
          build_first_auth_chain/3, eap_only_selected/2, plmn_certificate/3,
          signature_hash_algorithms/1,
          classify_register_ue_result/1,
@@ -71,6 +72,14 @@
 -define(N_SIGNATURE_HASH_ALGORITHMS, 16431).
 %% RFC 8784 §3: post-quantum preshared keys.
 -define(N_USE_PPK,      16435).
+%% RFC 7383: IKEV2_FRAGMENTATION_SUPPORTED and the Encrypted Fragment payload.
+-define(N_IKEV2_FRAGMENTATION_SUPPORTED, 16430).
+-define(PL_SKF, 53).
+%% Bounds of a request under reassembly; a UE has no reason to exceed them.
+-define(MAX_RX_FRAGMENTS, 64).
+-define(MAX_REASSEMBLED_BYTES, 65535).
+%% Fragmented responses kept for retransmission (process dictionary).
+-define(FRAGMENT_CACHE_SIZE, 4).
 -define(N_PPK_IDENTITY, 16436).
 -define(N_NO_PPK_AUTH,  16437).
 -define(N_AUTHENTICATION_FAILED, 24).
@@ -235,7 +244,16 @@
     %% Responder SPI of the first IKE SA once the IKE SA was rekeyed: the
     %% id of the tunnel towards lawful interception, which must not
     %% change with a rekey.
-    tunnel_id :: non_neg_integer() | undefined
+    tunnel_id :: non_neg_integer() | undefined,
+    %% RFC 7383: both sides sent N(IKEV2_FRAGMENTATION_SUPPORTED) in
+    %% IKE_SA_INIT. Stays with the tunnel across a rekey of the IKE SA.
+    frag_supported = false :: boolean(),
+    %% Request under reassembly, see fragment_add/7.
+    frag_rx :: map() | undefined,
+    %% The last reassembled request, {MsgId, ExchangeType, Header, Message}:
+    %% a later fragment 1 of it is a retransmission.
+    frag_done :: {non_neg_integer(), non_neg_integer(), map(), binary()}
+               | undefined
 }).
 
 %%====================================================================
@@ -564,6 +582,9 @@ idle({call, From}, get_info, Data) ->
 ike_sa_init(enter, _OldState, Data) ->
     {keep_state, Data, [{state_timeout, ?IKE_AUTH_TIMEOUT, timeout}]};
 
+ike_sa_init(cast, {ikev2, #{next_payload := ?PL_SKF} = Header, RawData, FromPort}, Data) ->
+    handle_fragment(Header, RawData, FromPort, Data);
+
 ike_sa_init(cast, {ikev2, #{exchange_type := ike_auth} = Header, RawData, FromPort}, Data) ->
     handle_ike_auth_request(Header, RawData, refresh_peer_port(Data, FromPort));
 
@@ -577,7 +598,7 @@ ike_sa_init(cast, {ikev2, #{exchange_type := ike_sa_init} = Header, _RawData, Fr
     #data{peer_port = PeerPort} = Data,
     logger:info("IKE_SA_INIT retransmit detected, re-sending cached response "
                 "(~p bytes) to ~p:~p", [byte_size(Resp), PeerIP, PeerPort]),
-    catch epdg_ikev2_listener:send(PeerIP, PeerPort, sa_init_reply_port(Header), Resp),
+    catch ike_send(PeerIP, PeerPort, sa_init_reply_port(Header), Resp),
     {keep_state, Data};
 
 ike_sa_init(cast, {ikev2, _, _, _}, Data) ->
@@ -606,6 +627,9 @@ ike_sa_init({call, From}, get_info, Data) ->
 ike_auth(enter, _OldState, Data) ->
     {keep_state, Data, [{state_timeout, ?IKE_AUTH_TIMEOUT, timeout}]};
 
+ike_auth(cast, {ikev2, #{next_payload := ?PL_SKF} = Header, RawData, FromPort}, Data) ->
+    handle_fragment(Header, RawData, FromPort, Data);
+
 %% RFC 7296 §2.1 retransmission: if we already responded to this MsgId,
 %% retransmit the cached response instead of re-processing.
 ike_auth(cast, {ikev2, #{exchange_type := ike_auth, message_id := MsgId} = _Header,
@@ -615,7 +639,7 @@ ike_auth(cast, {ikev2, #{exchange_type := ike_auth, message_id := MsgId} = _Head
   when is_binary(LastResp), byte_size(LastResp) > 0 ->
     Data1 = refresh_peer_port(Data, FromPort),
     #data{peer_ip = PIP, peer_port = PP} = Data1,
-    catch epdg_ikev2_listener:send(PIP, PP, LastResp),
+    catch ike_send(PIP, PP, LastResp),
     logger:notice("ike_auth: retransmitting cached response (~B bytes) "
                   "msg_id=~B IMSI=~p", [byte_size(LastResp), MsgId, IMSI]),
     {keep_state, Data1};
@@ -688,6 +712,9 @@ established(enter, _OldState, #data{responder_spi = RSPI, imsi = IMSI,
     Interval = epdg_config:get(dpd_interval, ?DPD_INTERVAL),
     {keep_state, Data, [{state_timeout, Interval, dpd}]};
 
+established(cast, {ikev2, #{next_payload := ?PL_SKF} = Header, RawData, FromPort}, Data) ->
+    handle_fragment(Header, RawData, FromPort, Data);
+
 established(cast, {ikev2, #{responder_spi := OldRSPI} = Header, RawData, FromPort},
             #data{old_ike = #{rspi := OldRSPI}} = Data) ->
     %% For the IKE SA that a rekey replaced.
@@ -730,7 +757,7 @@ established(cast, {ikev2, #{exchange_type := ike_auth, message_id := MsgId} = _H
     case LastResp of
         Bin when is_binary(Bin), byte_size(Bin) > 0 ->
             #data{peer_ip = PIP, peer_port = PP} = Data1,
-            catch epdg_ikev2_listener:send(PIP, PP, Bin),
+            catch ike_send(PIP, PP, Bin),
             logger:notice("established: retransmitting IKE_AUTH response "
                           "(~B bytes) msg_id=~B IMSI=~p",
                           [byte_size(Bin), MsgId, IMSI]);
@@ -1052,8 +1079,14 @@ handle_ike_sa_init_request(#{initiator_spi := ISPI, next_payload := NextPL,
                                 "this SA will not use a PPK", [PeerIP, PeerPort]);
                 _ -> ok
             end,
+            %% RFC 7383 section 2.3: fragmentation is used only when both
+            %% sides announce it here.
+            FragSupported =
+                epdg_config:get(ike_fragmentation, true)
+                andalso find_notify(?N_IKEV2_FRAGMENTATION_SUPPORTED, Payloads),
             Data1 = Data#data{redirect_supported = RedirectSupported,
                               use_ppk = UsePpk,
+                              frag_supported = FragSupported,
                               peer_sig_hashes = signature_hash_algorithms(Payloads)},
             case process_sa_init_payloads(Payloads) of
                 {ok, Parsed} ->
@@ -1279,8 +1312,13 @@ send_sa_init_response(ISPI, MsgId,
                               0, ?N_USE_PPK, <<>>, <<>>)}];
         false -> []
     end,
+    FragChain = case Data#data.frag_supported of
+        true  -> [{notify, epdg_ikev2_codec:encode_notify_payload(
+                              0, ?N_IKEV2_FRAGMENTATION_SUPPORTED, <<>>, <<>>)}];
+        false -> []
+    end,
     Payloads = Payloads2 ++ [{notify, NatSourceNotify},
-                             {notify, NatDestNotify}] ++ PpkChain,
+                             {notify, NatDestNotify}] ++ PpkChain ++ FragChain,
 
     {FirstPL, PayloadBin} = epdg_ikev2_codec:encode_payloads(Payloads),
 
@@ -1294,7 +1332,7 @@ send_sa_init_response(ISPI, MsgId,
           message_id        => MsgId,
           payload_bin       => PayloadBin}),
 
-    case epdg_ikev2_listener:send(PeerIP, PeerPort, LocalPort, RespBytes) of
+    case ike_send(PeerIP, PeerPort, LocalPort, RespBytes) of
         ok -> ok;
         {error, SendErr} ->
             logger:warning("Failed to send IKE_SA_INIT response to ~p:~p: ~p",
@@ -1324,7 +1362,7 @@ send_notify_and_stop(ISPI, MsgId, Reason, LocalPort,
                       #data{responder_spi = RSPI, peer_ip = PeerIP,
                             peer_port = PeerPort} = Data) ->
     RespBytes = build_notify_response(ISPI, RSPI, MsgId, Reason),
-    catch epdg_ikev2_listener:send(PeerIP, PeerPort, LocalPort, RespBytes),
+    catch ike_send(PeerIP, PeerPort, LocalPort, RespBytes),
     {stop, normal, Data}.
 
 %% Local port an IKE_SA_INIT response is sent from: the one the request
@@ -1581,7 +1619,7 @@ handle_ike_auth_request(Header, RawData,
                                 case encrypt_and_mirror(
                                        KeyParams, Keys, Hdr, InnerChain, Data) of
                                     {ok, RespBytes} ->
-                                        catch epdg_ikev2_listener:send(
+                                        catch ike_send(
                                                 PeerIP, PeerPort, RespBytes),
                                         logger:info(
                                           "IKE_AUTH response sent (~p bytes) "
@@ -1800,12 +1838,230 @@ trace_meta(#data{imsi = IMSI, apn = APN, ue_nai = NAI,
 encrypt_and_mirror(KeyParams, Keys, Hdr, InnerChain, Data) ->
     case epdg_ikev2_crypto:encode_encrypted_message(
            KeyParams, Keys, responder, Hdr, InnerChain) of
-        {ok, _Bytes} = Ok ->
+        {ok, Bytes} = Ok ->
             mirror_out(Hdr, InnerChain, Data),
+            maybe_fragment(KeyParams, Keys, Hdr, InnerChain, Bytes, Data),
             Ok;
         {error, _} = Err ->
             Err
     end.
+
+%%====================================================================
+%% IKEv2 message fragmentation (RFC 7383)
+%%====================================================================
+
+%% Outbound. A message that would not fit the configured MTU is also
+%% encoded as fragments when the UE supports them. The callers keep
+%% handling the unfragmented message (they send it, cache it for
+%% retransmission and log its size); ike_send/3 sends the fragments in its
+%% place. The fragments are kept in the process dictionary under the
+%% message itself, because the callers pass that binary on and not the
+%% session data.
+maybe_fragment(KeyParams, Keys, Hdr, InnerChain, Bytes,
+               #data{frag_supported = true, peer_ip = PeerIP, imsi = IMSI}) ->
+    MaxLen = max_ike_message_len(PeerIP),
+    case byte_size(Bytes) > MaxLen of
+        true ->
+            {FirstInner, Inner} = epdg_ikev2_codec:encode_payloads(InnerChain),
+            case epdg_ikev2_crypto:encode_fragments(
+                   KeyParams, Keys, responder, Hdr, FirstInner, Inner, MaxLen) of
+                {ok, Fragments} ->
+                    remember_fragments(Bytes, Fragments),
+                    epdg_metrics:inc(ike_messages_fragmented_total),
+                    logger:info("IKE message of ~B bytes goes out as ~B "
+                                "fragments msg_id=~B IMSI=~p",
+                                [byte_size(Bytes), length(Fragments),
+                                 maps:get(message_id, Hdr), IMSI]);
+                {error, Reason} ->
+                    logger:warning("IKE message of ~B bytes not fragmented: "
+                                   "~p IMSI=~p", [byte_size(Bytes), Reason, IMSI])
+            end;
+        false ->
+            ok
+    end;
+maybe_fragment(_KeyParams, _Keys, _Hdr, _InnerChain, _Bytes, _Data) ->
+    ok.
+
+%% Largest IKE message whose IP datagram stays within the fragment MTU: the
+%% IP and UDP headers and the non-ESP marker of port 4500 (RFC 3948) go off.
+max_ike_message_len(PeerIP) ->
+    IpHdr = case PeerIP of
+        {_, _, _, _, _, _, _, _} -> 40;
+        _ -> 20
+    end,
+    epdg_config:get(ike_fragment_mtu, 1280) - IpHdr - 8 - 4.
+
+remember_fragments(Bytes, Fragments) ->
+    Known = case get(ike_fragment_keys) of
+        undefined -> [];
+        L -> L
+    end,
+    {Keep, Drop} = case length(Known) >= ?FRAGMENT_CACHE_SIZE of
+        true  -> lists:split(?FRAGMENT_CACHE_SIZE - 1, Known);
+        false -> {Known, []}
+    end,
+    [erase({ike_fragments, Old}) || Old <- Drop],
+    put({ike_fragments, Bytes}, Fragments),
+    put(ike_fragment_keys, [Bytes | Keep]),
+    ok.
+
+%% Send an SK-protected message, as its fragments if maybe_fragment/6 made
+%% some. A retransmission of the cached message takes the same way.
+ike_send(IP, Port, Msg) ->
+    case get({ike_fragments, Msg}) of
+        undefined ->
+            epdg_ikev2_listener:send(IP, Port, Msg);
+        Fragments ->
+            lists:foldl(fun(Fragment, _) ->
+                                epdg_ikev2_listener:send(IP, Port, Fragment)
+                        end, ok, Fragments)
+    end.
+
+%% IKE_SA_INIT and other unprotected messages: never fragmented.
+ike_send(IP, Port, LocalPort, Msg) ->
+    epdg_ikev2_listener:send(IP, Port, LocalPort, Msg).
+
+%% Inbound: one Encrypted Fragment message of the UE. Each fragment is
+%% verified and decrypted on its own; when the last one is in, the request
+%% is handed to the state machine as an ordinary SK-protected message, so
+%% every handler, the retransmission checks and the trace see one message.
+handle_fragment(#{message_id := MsgId, exchange_type_raw := ExType} = Header,
+                RawData, FromPort,
+                #data{frag_supported = true, peer_ip = PeerIP} = Data) ->
+    case fragment_keys(Data) of
+        undefined ->
+            {keep_state, Data};
+        {KeyParams, Keys} ->
+            case epdg_ikev2_crypto:decode_fragment(
+                   KeyParams, Keys, initiator, RawData) of
+                {error, Reason} ->
+                    epdg_metrics:inc(ike_fragments_dropped_total),
+                    logger:notice("IKE fragment dropped: ~p peer=~p msg_id=~B",
+                                  [Reason, PeerIP, MsgId]),
+                    {keep_state, Data};
+                {ok, #{frag_num := N, total := Total,
+                       next_payload := NextPl, data := Chunk}} ->
+                    epdg_metrics:inc(ike_fragments_received_total),
+                    accept_fragment(MsgId, ExType, N, Total, NextPl, Chunk,
+                                    Header, FromPort, KeyParams, Keys, Data)
+            end
+    end;
+handle_fragment(#{message_id := MsgId}, _RawData, _FromPort,
+                #data{peer_ip = PeerIP} = Data) ->
+    %% RFC 7383 section 2.3: not negotiated, so not accepted.
+    epdg_metrics:inc(ike_fragments_dropped_total),
+    logger:notice("IKE fragment dropped: fragmentation not negotiated "
+                  "peer=~p msg_id=~B", [PeerIP, MsgId]),
+    {keep_state, Data}.
+
+%% RFC 7383 section 2.6.1: a fragment of the request that was reassembled
+%% last is a retransmission; only its fragment 1 triggers the answer, so a
+%% retransmitted request is answered once and not once per fragment.
+accept_fragment(MsgId, ExType, 1, _Total, _NextPl, _Chunk, _Header, FromPort,
+                _KeyParams, _Keys,
+                #data{frag_done = {MsgId, ExType, DoneHeader, DoneMsg}} = Data) ->
+    {keep_state, Data,
+     [{next_event, cast, {ikev2, DoneHeader, DoneMsg, FromPort}}]};
+accept_fragment(MsgId, ExType, _N, _Total, _NextPl, _Chunk, _Header, _FromPort,
+                _KeyParams, _Keys,
+                #data{frag_done = {MsgId, ExType, _, _}} = Data) ->
+    {keep_state, Data};
+accept_fragment(MsgId, ExType, N, Total, NextPl, Chunk, Header, FromPort,
+                KeyParams, Keys, #data{frag_rx = Rx, imsi = IMSI} = Data) ->
+    case fragment_add(Rx, MsgId, ExType, N, Total, NextPl, Chunk) of
+        ignore ->
+            {keep_state, Data};
+        {more, Rx1} ->
+            {keep_state, Data#data{frag_rx = Rx1}};
+        {complete, FirstInner, Inner} ->
+            %% The same request as the UE would have sent it unfragmented,
+            %% protected with the UE's keys.
+            SkHdr = maps:with([initiator_spi, responder_spi, exchange_type_raw,
+                               flags, message_id], Header),
+            {ok, Msg} = epdg_ikev2_crypto:encode_encrypted_inner(
+                          KeyParams, Keys, initiator, SkHdr, FirstInner, Inner),
+            {ok, MsgHeader0} = epdg_ikev2_codec:decode_header(Msg),
+            MsgHeader = maps:merge(
+                          MsgHeader0,
+                          maps:with([from_ip, from_port, local_port], Header)),
+            epdg_metrics:inc(ike_messages_reassembled_total),
+            logger:info("IKE request reassembled from ~B fragments (~B bytes) "
+                        "msg_id=~B IMSI=~p",
+                        [Total, byte_size(Inner), MsgId, IMSI]),
+            {keep_state,
+             Data#data{frag_rx = undefined,
+                       frag_done = {MsgId, ExType, MsgHeader, Msg}},
+             [{next_event, cast, {ikev2, MsgHeader, Msg, FromPort}}]}
+    end.
+
+%% Add one verified fragment to the request under reassembly (RFC 7383
+%% section 2.6). Rx is undefined or
+%% #{msg_id, ex_type, total, first_inner, bytes, parts => #{N => Chunk}}.
+-spec fragment_add(map() | undefined, non_neg_integer(), non_neg_integer(),
+                   pos_integer(), pos_integer(), non_neg_integer(), binary()) ->
+          ignore | {more, map()} | {complete, non_neg_integer(), binary()}.
+fragment_add(_Rx, _MsgId, _ExType, _N, Total, _NextPl, _Chunk)
+  when Total > ?MAX_RX_FRAGMENTS ->
+    ignore;
+fragment_add(#{msg_id := MsgId, ex_type := ExType, total := Total} = Rx,
+             MsgId, ExType, N, Total, NextPl, Chunk) ->
+    #{parts := Parts, bytes := Bytes, first_inner := First0} = Rx,
+    case maps:is_key(N, Parts) of
+        true ->
+            %% A duplicate: the first copy stays.
+            {more, Rx};
+        false when Bytes + byte_size(Chunk) > ?MAX_REASSEMBLED_BYTES ->
+            ignore;
+        false ->
+            Parts1 = Parts#{N => Chunk},
+            First = case N of 1 -> NextPl; _ -> First0 end,
+            case map_size(Parts1) of
+                Total ->
+                    Inner = iolist_to_binary(
+                              [maps:get(I, Parts1) || I <- lists:seq(1, Total)]),
+                    {complete, First, Inner};
+                _ ->
+                    {more, Rx#{parts := Parts1, first_inner := First,
+                               bytes := Bytes + byte_size(Chunk)}}
+            end
+    end;
+fragment_add(#{msg_id := MsgId, ex_type := ExType, total := Known},
+             MsgId, ExType, _N, Total, _NextPl, _Chunk) when Total < Known ->
+    %% Fewer Total Fragments than already seen: an older attempt of the
+    %% sender with a larger fragment size.
+    ignore;
+fragment_add(#{msg_id := Known}, MsgId, _ExType, _N, _Total, _NextPl, _Chunk)
+  when MsgId < Known ->
+    ignore;
+fragment_add(_Rx, MsgId, ExType, N, Total, NextPl, Chunk) ->
+    %% The first fragment of a request, of a newer request, or of the same
+    %% request sent again in more (smaller) fragments: start over.
+    fragment_add(#{msg_id => MsgId, ex_type => ExType, total => Total,
+                   first_inner => 0, bytes => 0, parts => #{}},
+                 MsgId, ExType, N, Total, NextPl, Chunk).
+
+%% Keys for the UE's fragments. Before the first IKE_AUTH request is
+%% handled the session has none yet: they follow from IKE_SA_INIT alone
+%% (RFC 7296 section 2.14), as in handle_ike_auth_request/3.
+fragment_keys(#data{keys_params = KeyParams, ike_keys = Keys})
+  when KeyParams =/= undefined, Keys =/= undefined ->
+    {KeyParams, Keys};
+fragment_keys(#data{crypto_suite = Suite, shared_secret = SharedSecret,
+                    nonce_i = NonceI, nonce_r = NonceR,
+                    initiator_spi = ISPI, responder_spi = RSPI})
+  when Suite =/= undefined, is_binary(SharedSecret), SharedSecret =/= <<>>,
+       is_binary(NonceI), is_binary(NonceR) ->
+    case epdg_ikev2_codec:keys_params_for_suite(Suite) of
+        {ok, KeyParams} ->
+            Keys = epdg_ikev2_crypto:derive_ike_keys(
+                     SharedSecret, NonceI, NonceR,
+                     KeyParams#{spi_i => <<ISPI:64>>, spi_r => <<RSPI:64>>}),
+            {KeyParams, Keys};
+        {error, _} ->
+            undefined
+    end;
+fragment_keys(_Data) ->
+    undefined.
 
 %%====================================================================
 %% IKE_AUTH EAP continuation
@@ -2474,7 +2730,7 @@ finalize_ike_auth_redirect(MsgId, InFlags, ISPI, RSPI, IDrBody, NonceI,
             message_id        => MsgId},
     case encrypt_and_mirror(KeyParams, Keys, Hdr, InnerChain, Data0) of
         {ok, RespBytes} ->
-            catch epdg_ikev2_listener:send(PeerIP, PeerPort, RespBytes),
+            catch ike_send(PeerIP, PeerPort, RespBytes),
             epdg_metrics:inc(ike_redirects_sent_total),
             logger:info("IKE_AUTH REDIRECT response sent (~B bytes) IMSI=~p",
                         [byte_size(RespBytes), Data0#data.imsi]),
@@ -2621,7 +2877,7 @@ finalize_ike_auth_setup(MsgId, InFlags, ISPI, RSPI, InnerPayloads,
 
     case encrypt_and_mirror(KeyParams, Keys, Hdr, InnerChain, Data0) of
         {ok, RespBytes} ->
-            catch epdg_ikev2_listener:send(PeerIP, PeerPort, RespBytes),
+            catch ike_send(PeerIP, PeerPort, RespBytes),
             logger:info("IKE_AUTH final response sent (~B bytes) IMSI=~p "
                         "ue_inner_ip=~p ue_inner_ip6=~p "
                         "pcscf4=~p pcscf6=~p dns4=~p dns6=~p",
@@ -3250,7 +3506,7 @@ send_ike_notify_and_stop(MsgId, InFlags, ISPI, RSPI, NotifyType,
             message_id        => MsgId},
     case encrypt_and_mirror(KeyParams, Keys, Hdr, [{notify, NotifyBin}], Data) of
         {ok, RespBytes} ->
-            catch epdg_ikev2_listener:send(PeerIP, PeerPort, RespBytes);
+            catch ike_send(PeerIP, PeerPort, RespBytes);
         _ -> ok
     end,
     {stop, normal, Data}.
@@ -3269,7 +3525,7 @@ send_eap_to_ue(EapOut, MsgId, InFlags, ISPI, RSPI,
     InnerChain = [{eap, EapBin} | Ask],
     case encrypt_and_mirror(KeyParams, Keys, Hdr, InnerChain, Data1) of
         {ok, RespBytes} ->
-            catch epdg_ikev2_listener:send(PeerIP, PeerPort, RespBytes),
+            catch ike_send(PeerIP, PeerPort, RespBytes),
             logger:info("IKE_AUTH(cont) sent EAP relay (~p bytes) "
                         "MsgId=~B peer=~p:~p",
                         [byte_size(RespBytes), MsgId, PeerIP, PeerPort]),
@@ -3372,7 +3628,7 @@ handle_create_child_sa(#{message_id := MsgId}, _RawData,
                              peer_ip = PeerIP, peer_port = PeerPort} = Data) ->
     %% RFC 7296 §2.1: a retransmitted request gets the same response. A
     %% second run would derive other keys than the UE already uses.
-    catch epdg_ikev2_listener:send(PeerIP, PeerPort, Resp),
+    catch ike_send(PeerIP, PeerPort, Resp),
     {keep_state, Data};
 handle_create_child_sa(#{message_id := MsgId}, _RawData,
                        #data{ccsa_last = {Last, _}} = Data) when MsgId < Last ->
@@ -3449,7 +3705,7 @@ ccsa_send(MsgId, Chain, #data{keys_params = KeyParams, ike_keys = Keys,
             message_id        => MsgId},
     case encrypt_and_mirror(KeyParams, Keys, Hdr, Chain, Data) of
         {ok, Bytes} = Ok ->
-            catch epdg_ikev2_listener:send(PeerIP, PeerPort, Bytes),
+            catch ike_send(PeerIP, PeerPort, Bytes),
             Ok;
         {error, _} = Err ->
             Err
@@ -3604,7 +3860,7 @@ handle_old_ike_message(#{exchange_type := create_child_sa,
                        #data{old_ike = #{ccsa_last := {MsgId, Resp}},
                              peer_ip = PeerIP, peer_port = PeerPort} = Data)
   when (Flags band 16#20) =:= 0 ->
-    catch epdg_ikev2_listener:send(PeerIP, PeerPort, Resp),
+    catch ike_send(PeerIP, PeerPort, Resp),
     {keep_state, Data};
 handle_old_ike_message(#{exchange_type := informational,
                          message_id := MsgId, flags := Flags} = Header,
@@ -3626,7 +3882,7 @@ handle_old_ike_message(#{exchange_type := informational,
                     message_id        => MsgId},
             case encrypt_and_mirror(KeyParams, Keys, Hdr, [], Data) of
                 {ok, Bytes} ->
-                    catch epdg_ikev2_listener:send(PeerIP, PeerPort, Bytes);
+                    catch ike_send(PeerIP, PeerPort, Bytes);
                 _ -> ok
             end,
             case delete_targets(Payloads) of
@@ -4111,7 +4367,7 @@ send_cookie2_request(Cookie, MsgId,
     try
         case encrypt_and_mirror(KeyParams, Keys, Hdr, [{notify, Notify}], Data) of
             {ok, Bytes} ->
-                catch epdg_ikev2_listener:send(PeerIP, PeerPort, Bytes),
+                catch ike_send(PeerIP, PeerPort, Bytes),
                 ok;
             {error, EncErr} ->
                 logger:info("MOBIKE RR: COOKIE2 encode failed: ~p", [EncErr]),
@@ -4140,7 +4396,7 @@ send_informational_response(MsgId, ExtraPayloads,
             flags             => 16#20,  %% Response=1, Initiator=0
             message_id        => MsgId},
     case encrypt_and_mirror(KeyParams, Keys, Hdr, ExtraPayloads, Data) of
-        {ok, Bytes} -> catch epdg_ikev2_listener:send(PeerIP, PeerPort, Bytes);
+        {ok, Bytes} -> catch ike_send(PeerIP, PeerPort, Bytes);
         _ -> ok
     end,
     ok.
@@ -4355,7 +4611,7 @@ send_dpd_probe(#data{ike_keys = Keys, keys_params = KeyParams,
     try
         case encrypt_and_mirror(KeyParams, Keys, Hdr, [], Data) of
             {ok, Bytes} ->
-                catch epdg_ikev2_listener:send(PeerIP, PeerPort, Bytes),
+                catch ike_send(PeerIP, PeerPort, Bytes),
                 epdg_metrics:inc(dpd_probes_sent_total),
                 %% Persist the consumed message-id AFTER the send (see
                 %% epdg_session_store:update_message_id/2 for why after,
@@ -4436,7 +4692,7 @@ try_send_redirect_informational({GwType, GwId},
         case encrypt_and_mirror(KeyParams, Keys, Hdr,
                                 [{notify, RedirectNotify}], Data) of
             {ok, Bytes} ->
-                catch epdg_ikev2_listener:send(PeerIP, PeerPort, Bytes),
+                catch ike_send(PeerIP, PeerPort, Bytes),
                 epdg_metrics:inc(ike_redirects_sent_total),
                 logger:info("Drain: IKEv2 REDIRECT informational sent "
                             "(~B bytes) gw_type=~B peer=~p:~p",
@@ -4503,7 +4759,7 @@ try_send_delete_informational(#data{ike_keys = Keys,
         case encrypt_and_mirror(KeyParams, Keys, Hdr,
                                 [{delete, DeletePayload}], Data) of
             {ok, Bytes} ->
-                catch epdg_ikev2_listener:send(PeerIP, PeerPort, Bytes),
+                catch ike_send(PeerIP, PeerPort, Bytes),
                 logger:info("Drain: IKEv2 DELETE informational sent "
                             "(~B bytes) peer=~p:~p",
                             [byte_size(Bytes), PeerIP, PeerPort]),

@@ -89,6 +89,13 @@ init() ->
                   "(RFC 5998; false always sends CERT+AUTH)",
                   [get(eap_only_auth, true)]),
 
+    %% RFC 7383 IKEv2 message fragmentation, negotiated in IKE_SA_INIT. The
+    %% MTU is the size of the IP datagram a fragment may fill: 1280 is the
+    %% IPv6 minimum link MTU, which the RFC suggests when the path MTU is
+    %% not known.
+    set_from_env_bool("EPDG_IKE_FRAGMENTATION", ike_fragmentation, true),
+    set_from_env_int("EPDG_IKE_FRAGMENT_MTU", ike_fragment_mtu, 1280),
+
     %% XFRM / IPsec
     set_from_env("EPDG_IPSEC_OFFLOAD", ipsec_offload, "auto"),
     set_from_env("EPDG_IPSEC_IFACE", ipsec_iface, "eth0"),

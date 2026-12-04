@@ -15,6 +15,8 @@
          derive_rekeyed_ike_keys/6,
          encrypt_sk/4, decrypt_sk/4,
          encode_encrypted_message/5, decode_encrypted_message/4,
+         encode_encrypted_inner/6,
+         encode_fragments/7, decode_fragment/4,
          derive_aka_prime_keys/4,
          load_certificate_chain/1, load_private_key/1,
          sign_auth_data/5, sign_octets/3,
@@ -377,6 +379,12 @@ decrypt_sk(Alg, Key, <<IV:16/binary, Ciphertext/binary>>, _AAD)
 -define(IKE_HDR_LEN, 28).
 -define(SK_HDR_LEN, 4).
 -define(PAYLOAD_SK, 46).
+%% RFC 7383: Encrypted Fragment payload and the Fragment Number / Total
+%% Fragments fields behind its generic payload header.
+-define(PAYLOAD_SKF, 53).
+-define(SKF_HDR_LEN, 8).
+%% Below this many inner bytes per fragment a size limit is refused.
+-define(MIN_FRAGMENT_CHUNK, 64).
 
 %% Encode a full IKE message with an SK payload chain.
 %%
@@ -390,74 +398,231 @@ decrypt_sk(Alg, Key, <<IV:16/binary, Ciphertext/binary>>, _AAD)
 -spec encode_encrypted_message(map(), map(), responder | initiator,
                                 map(), [{atom(), binary()}]) ->
     {ok, binary()} | {error, term()}.
-encode_encrypted_message(#{is_aead := true, enc_alg := EncAlg,
-                           enc_base_key_len := EncKeyLen, salt_len := SaltLen},
-                         Keys, Direction,
-                         #{initiator_spi := ISPI, responder_spi := RSPI,
-                           exchange_type_raw := ExType, flags := Flags,
-                           message_id := MsgId}, InnerChain) ->
+encode_encrypted_message(SuiteParams, Keys, Direction, HeaderIn, InnerChain) ->
+    {FirstInnerType, InnerBin} = epdg_ikev2_codec:encode_payloads(InnerChain),
+    encode_encrypted_inner(SuiteParams, Keys, Direction, HeaderIn,
+                           FirstInnerType, InnerBin).
+
+%% Same as encode_encrypted_message/5 for an inner payload chain that is
+%% already encoded: FirstInnerType is the type of its first payload.
+-spec encode_encrypted_inner(map(), map(), responder | initiator, map(),
+                             non_neg_integer(), binary()) ->
+    {ok, binary()} | {error, term()}.
+encode_encrypted_inner(SuiteParams, Keys, Direction, HeaderIn,
+                       FirstInnerType, InnerBin) ->
+    seal(SuiteParams, Keys, Direction, HeaderIn, ?PAYLOAD_SK,
+         FirstInnerType, <<>>, InnerBin).
+
+%% RFC 7383: the same message as a list of IKE messages, each with one
+%% Encrypted Fragment payload and at most MaxMsgLen bytes long. Every
+%% fragment is encrypted and integrity-protected on its own (section 2.5);
+%% only fragment 1 names the type of the first inner payload.
+-spec encode_fragments(map(), map(), responder | initiator, map(),
+                       non_neg_integer(), binary(), pos_integer()) ->
+    {ok, [binary(), ...]} | {error, term()}.
+encode_fragments(SuiteParams, Keys, Direction, HeaderIn,
+                 FirstInnerType, InnerBin, MaxMsgLen) ->
+    case fragment_chunk_size(SuiteParams, MaxMsgLen) of
+        ChunkSize when ChunkSize >= ?MIN_FRAGMENT_CHUNK ->
+            Chunks = split_chunks(InnerBin, ChunkSize),
+            Total = length(Chunks),
+            case Total =< 16#ffff of
+                true ->
+                    seal_fragments(SuiteParams, Keys, Direction, HeaderIn,
+                                   FirstInnerType, Chunks, 1, Total, []);
+                false ->
+                    {error, too_many_fragments}
+            end;
+        _ ->
+            {error, fragment_size_too_small}
+    end.
+
+seal_fragments(_SuiteParams, _Keys, _Direction, _HeaderIn, _First, [], _N,
+               _Total, Acc) ->
+    {ok, lists:reverse(Acc)};
+seal_fragments(SuiteParams, Keys, Direction, HeaderIn, First, [Chunk | Rest],
+               N, Total, Acc) ->
+    NextPl = case N of 1 -> First; _ -> 0 end,
+    case seal(SuiteParams, Keys, Direction, HeaderIn, ?PAYLOAD_SKF, NextPl,
+              <<N:16, Total:16>>, Chunk) of
+        {ok, Msg} ->
+            seal_fragments(SuiteParams, Keys, Direction, HeaderIn, First,
+                           Rest, N + 1, Total, [Msg | Acc]);
+        {error, _} = Err ->
+            Err
+    end.
+
+%% Inner bytes that fit into one fragment message of MaxMsgLen bytes: the
+%% IKE header, the 8 byte fragment payload header, IV, ICV and the Pad
+%% Length octet go off, and CBC needs whole cipher blocks.
+fragment_chunk_size(#{is_aead := true}, MaxMsgLen) ->
+    MaxMsgLen - ?IKE_HDR_LEN - ?SKF_HDR_LEN - 8 - 16 - 1;
+fragment_chunk_size(#{is_aead := false, integ_alg := IntegAlg}, MaxMsgLen) ->
+    Room = MaxMsgLen - ?IKE_HDR_LEN - ?SKF_HDR_LEN - 16 - icv_len(IntegAlg),
+    (Room div 16) * 16 - 1;
+fragment_chunk_size(_, _) ->
+    0.
+
+split_chunks(Bin, Size) when byte_size(Bin) =< Size ->
+    [Bin];
+split_chunks(Bin, Size) ->
+    <<Chunk:Size/binary, Rest/binary>> = Bin,
+    [Chunk | split_chunks(Rest, Size)].
+
+%% One encrypted payload as a complete IKE message. PlType is the Encrypted
+%% payload (46) or the Encrypted Fragment payload (53); Extra holds what
+%% follows the generic payload header before the IV: nothing, or Fragment
+%% Number and Total Fragments. The ICV (the AAD of an AEAD cipher) covers
+%% the IKE header, the payload header and Extra (RFC 7296 section 3.14,
+%% RFC 5282 section 5.1, RFC 7383 section 2.5).
+seal(#{is_aead := true, enc_alg := EncAlg,
+       enc_base_key_len := EncKeyLen, salt_len := SaltLen},
+     Keys, Direction,
+     #{initiator_spi := ISPI, responder_spi := RSPI,
+       exchange_type_raw := ExType, flags := Flags,
+       message_id := MsgId}, PlType, NextPl, Extra, Chunk) ->
     {SK_e_full, _SK_a} = keys_for_direction(Direction, Keys),
     <<EncKey:EncKeyLen/binary, Salt:SaltLen/binary>> = SK_e_full,
-
-    {FirstInnerType, InnerBin} = epdg_ikev2_codec:encode_payloads(InnerChain),
-
-    %% Pad-only trailer per RFC 7296 §3.14: last byte = pad length.
-    %% For AEAD block alignment is not required; use a single pad-length
-    %% byte of 0x00 (zero-length padding).
-    Plaintext = <<InnerBin/binary, 0:8>>,
+    %% An AEAD cipher needs no block alignment: the Pad Length octet alone.
+    Plaintext = <<Chunk/binary, 0:8>>,
     IV = crypto:strong_rand_bytes(8),
     Nonce = <<Salt/binary, IV/binary>>,
-
-    CtLen    = byte_size(Plaintext),
-    SKBodyLen = ?SK_HDR_LEN + byte_size(IV) + CtLen + 16,
-    TotalLen  = ?IKE_HDR_LEN + SKBodyLen,
-
-    IkeHdr = <<ISPI:64, RSPI:64, ?PAYLOAD_SK:8, 2:4, 0:4,
+    PlLen = ?SK_HDR_LEN + byte_size(Extra) + byte_size(IV)
+            + byte_size(Plaintext) + 16,
+    TotalLen = ?IKE_HDR_LEN + PlLen,
+    IkeHdr = <<ISPI:64, RSPI:64, PlType:8, 2:4, 0:4,
                ExType:8, Flags:8, MsgId:32, TotalLen:32>>,
-    %% SK payload header: next_payload = first inner payload type, critical=0,
-    %% reserved=0, length = 4+IV+CT+ICV (i.e. full SK payload incl header).
-    SKPLen  = SKBodyLen,
-    SKHdr   = <<FirstInnerType:8, 0:8, SKPLen:16>>,
-    AAD     = <<IkeHdr/binary, SKHdr/binary>>,
-
+    PlHdr = <<NextPl:8, 0:8, PlLen:16, Extra/binary>>,
+    AAD = <<IkeHdr/binary, PlHdr/binary>>,
     {Ciphertext, Tag} =
         crypto:crypto_one_time_aead(aes_gcm_atom(EncAlg), EncKey, Nonce,
                                     Plaintext, AAD, 16, true),
-
-    {ok, <<IkeHdr/binary, SKHdr/binary, IV/binary, Ciphertext/binary, Tag/binary>>};
-encode_encrypted_message(#{is_aead := false, enc_alg := EncAlg,
-                           enc_base_key_len := EncKeyLen,
-                           integ_alg := IntegAlg, integ_key_len := IntegKeyLen},
-                         Keys, Direction,
-                         #{initiator_spi := ISPI, responder_spi := RSPI,
-                           exchange_type_raw := ExType, flags := Flags,
-                           message_id := MsgId}, InnerChain)
+    {ok, <<IkeHdr/binary, PlHdr/binary, IV/binary, Ciphertext/binary,
+           Tag/binary>>};
+seal(#{is_aead := false, enc_alg := EncAlg,
+       enc_base_key_len := EncKeyLen,
+       integ_alg := IntegAlg, integ_key_len := IntegKeyLen},
+     Keys, Direction,
+     #{initiator_spi := ISPI, responder_spi := RSPI,
+       exchange_type_raw := ExType, flags := Flags,
+       message_id := MsgId}, PlType, NextPl, Extra, Chunk)
   when EncAlg =:= aes_cbc_256 orelse EncAlg =:= aes_cbc_192
        orelse EncAlg =:= aes_cbc_128 ->
     {SK_e, SK_a} = keys_for_direction(Direction, Keys),
     <<EncKey:EncKeyLen/binary, _/binary>> = SK_e,
     <<IntegKey:IntegKeyLen/binary, _/binary>> = SK_a,
-    {FirstInnerType, InnerBin} = epdg_ikev2_codec:encode_payloads(InnerChain),
-    %% Pad so (InnerBin | Padding | Pad-Length-byte) is a multiple of 16.
-    InnerLen = byte_size(InnerBin),
-    PadBytes = (16 - ((InnerLen + 1) rem 16)) rem 16,
+    %% Pad so (Chunk | Padding | Pad Length) is a multiple of 16.
+    PadBytes = (16 - ((byte_size(Chunk) + 1) rem 16)) rem 16,
     Padding = crypto:strong_rand_bytes(PadBytes),
-    Plaintext = <<InnerBin/binary, Padding/binary, PadBytes:8>>,
+    Plaintext = <<Chunk/binary, Padding/binary, PadBytes:8>>,
     IV = crypto:strong_rand_bytes(16),
     Ciphertext = crypto:crypto_one_time(
         aes_cbc_atom(EncAlg), EncKey, IV, Plaintext, true),
     IcvLen = icv_len(IntegAlg),
-    SKBodyLen = ?SK_HDR_LEN + 16 + byte_size(Ciphertext) + IcvLen,
-    TotalLen  = ?IKE_HDR_LEN + SKBodyLen,
-    IkeHdr = <<ISPI:64, RSPI:64, ?PAYLOAD_SK:8, 2:4, 0:4,
+    PlLen = ?SK_HDR_LEN + byte_size(Extra) + 16 + byte_size(Ciphertext)
+            + IcvLen,
+    TotalLen = ?IKE_HDR_LEN + PlLen,
+    IkeHdr = <<ISPI:64, RSPI:64, PlType:8, 2:4, 0:4,
                ExType:8, Flags:8, MsgId:32, TotalLen:32>>,
-    SKHdr = <<FirstInnerType:8, 0:8, SKBodyLen:16>>,
-    MacIn = <<IkeHdr/binary, SKHdr/binary, IV/binary, Ciphertext/binary>>,
+    PlHdr = <<NextPl:8, 0:8, PlLen:16, Extra/binary>>,
+    MacIn = <<IkeHdr/binary, PlHdr/binary, IV/binary, Ciphertext/binary>>,
     MacFull = integ_mac(IntegAlg, IntegKey, MacIn),
     ICV = binary:part(MacFull, 0, IcvLen),
-    {ok, <<IkeHdr/binary, SKHdr/binary, IV/binary, Ciphertext/binary, ICV/binary>>};
-encode_encrypted_message(_, _, _, _, _) ->
+    {ok, <<MacIn/binary, ICV/binary>>};
+seal(_, _, _, _, _, _, _, _) ->
     {error, unsupported_crypto_suite}.
+
+%% Check and decrypt one Encrypted Fragment message (RFC 7383 section 2.5).
+%% next_payload is the type of the first inner payload in fragment 1 and 0
+%% in the others; data is this fragment's part of the inner payload chain.
+-spec decode_fragment(map(), map(), responder | initiator, binary()) ->
+    {ok, #{header := map(), frag_num := pos_integer(),
+           total := pos_integer(), next_payload := non_neg_integer(),
+           data := binary()}} | {error, term()}.
+decode_fragment(SuiteParams, Keys, PeerDirection, RawMessage) ->
+    case epdg_ikev2_codec:decode_header(RawMessage) of
+        {ok, #{next_payload := ?PAYLOAD_SKF, length := MsgLen,
+               payload_data := <<NextPl:8, _Flags:8, PlLen:16, FragNum:16,
+                                 Total:16, _/binary>>} = Header}
+          when MsgLen =:= byte_size(RawMessage),
+               PlLen =:= MsgLen - ?IKE_HDR_LEN,
+               FragNum >= 1, FragNum =< Total ->
+            %% The fragment payload is the whole message: what is covered
+            %% by the ICV are the bytes as they came in.
+            Covered = ?IKE_HDR_LEN + ?SKF_HDR_LEN,
+            <<Aad:Covered/binary, Body/binary>> = RawMessage,
+            case open(SuiteParams, Keys, PeerDirection, Aad, Body) of
+                {ok, Chunk} ->
+                    {ok, #{header => Header, frag_num => FragNum,
+                           total => Total, next_payload => NextPl,
+                           data => Chunk}};
+                {error, _} = Err ->
+                    Err
+            end;
+        {ok, #{next_payload := ?PAYLOAD_SKF}} ->
+            {error, fragment_malformed};
+        {ok, #{next_payload := Other}} ->
+            {error, {not_a_fragment, Other}};
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+%% Verify and decrypt IV | ciphertext | ICV behind the Covered bytes, and
+%% take the padding off.
+open(#{is_aead := true, enc_alg := EncAlg,
+       enc_base_key_len := EncKeyLen, salt_len := SaltLen},
+     Keys, PeerDirection, Covered, <<IV:8/binary, Rest/binary>>)
+  when byte_size(Rest) > 16 ->
+    {SK_e_full, _SK_a} = keys_for_direction(PeerDirection, Keys),
+    <<EncKey:EncKeyLen/binary, Salt:SaltLen/binary>> = SK_e_full,
+    CtLen = byte_size(Rest) - 16,
+    <<Ciphertext:CtLen/binary, Tag:16/binary>> = Rest,
+    case crypto:crypto_one_time_aead(aes_gcm_atom(EncAlg), EncKey,
+                                     <<Salt/binary, IV/binary>>, Ciphertext,
+                                     Covered, Tag, false) of
+        error -> {error, icv_check_failed};
+        Plaintext when is_binary(Plaintext) -> strip_padding(Plaintext)
+    end;
+open(#{is_aead := false, enc_alg := EncAlg,
+       enc_base_key_len := EncKeyLen,
+       integ_alg := IntegAlg, integ_key_len := IntegKeyLen},
+     Keys, PeerDirection, Covered, <<IV:16/binary, Rest/binary>>)
+  when EncAlg =:= aes_cbc_256 orelse EncAlg =:= aes_cbc_192
+       orelse EncAlg =:= aes_cbc_128 ->
+    {SK_e, SK_a} = keys_for_direction(PeerDirection, Keys),
+    <<EncKey:EncKeyLen/binary, _/binary>> = SK_e,
+    <<IntegKey:IntegKeyLen/binary, _/binary>> = SK_a,
+    IcvLen = icv_len(IntegAlg),
+    CtLen = byte_size(Rest) - IcvLen,
+    case CtLen > 0 andalso CtLen rem 16 =:= 0 of
+        true ->
+            <<Ciphertext:CtLen/binary, ICV:IcvLen/binary>> = Rest,
+            MacFull = integ_mac(IntegAlg, IntegKey,
+                                <<Covered/binary, IV/binary,
+                                  Ciphertext/binary>>),
+            case constant_time_equal(binary:part(MacFull, 0, IcvLen), ICV) of
+                true ->
+                    strip_padding(crypto:crypto_one_time(
+                                    aes_cbc_atom(EncAlg), EncKey, IV,
+                                    Ciphertext, false));
+                false ->
+                    {error, icv_check_failed}
+            end;
+        false ->
+            {error, ciphertext_not_block_aligned}
+    end;
+open(_, _, _, _, _) ->
+    {error, fragment_truncated}.
+
+strip_padding(<<>>) ->
+    {error, empty_plaintext};
+strip_padding(Plaintext) ->
+    PadLen = binary:last(Plaintext),
+    Total = byte_size(Plaintext),
+    case Total > PadLen of
+        true -> {ok, binary:part(Plaintext, 0, Total - PadLen - 1)};
+        false -> {error, invalid_padding}
+    end.
 
 %% Decode + decrypt an incoming SK-protected IKE message. Returns the
 %% decoded inner payload list plus the message header (for convenience).
